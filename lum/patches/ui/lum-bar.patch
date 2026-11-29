@@ -9,12 +9,11 @@ Lum: one 38 px bar instead of Chromium's tab strip + toolbar (docs/lum-ui-spec.m
 - Empty parts of the bar drag the window (Aero Snap, double-click to maximize).
 - The address is plain centered text (host bright, the rest dimmed, no "https://"), no icons
   around it, no placeholder. While not edited it reacts only over the text +60 px on both
-  sides. A click places the caret; editing happens in place, with no suggestions popup.
+  sides, also while it is edited. A click places the caret; editing happens in place, with no suggestions popup.
 - 38 x 38 buttons touching each other, no side padding.
 - Window buttons in Lum's "Round" style: arc down (green), arc up (yellow), circle (red),
   no hover background.
 - Colors of the default "Black" theme: black bar, light icons and text, no hover fills.
-
 --- a/chrome/browser/ui/color/chrome_color_mixers.cc
 +++ b/chrome/browser/ui/color/chrome_color_mixers.cc
 @@ -24,6 +24,11 @@
@@ -385,18 +384,18 @@ Lum: one 38 px bar instead of Chromium's tab strip + toolbar (docs/lum-ui-spec.m
            views::View::ConvertPointToTarget(view, child, point);
        return IsPositionInWindowCaptionForView(child, point_in_child);
      }
-+    // Lum: while not being edited, the address is interactive only over its
-+    // text and 60 px on both sides of it; the rest drags the window.
++    // Lum: the address is interactive only over its text and 60 px on both
++    // sides of it (also while it is being edited); the rest drags the window.
 +    if (views::IsViewClass<LocationBarView>(child)) {
 +      auto* omnibox =
 +          const_cast<LocationBarView*>(static_cast<const LocationBarView*>(child))
 +              ->omnibox_view();
-+      if (!omnibox || omnibox->HasFocus()) {
++      if (!omnibox) {
 +        return false;
 +      }
 +      const int text_width =
 +          gfx::GetStringWidth(omnibox->GetText(), omnibox->GetFontList());
-+      if (text_width == 0) {
++      if (text_width == 0 && !omnibox->HasFocus()) {
 +        return true;
 +      }
 +      const int center = child->bounds().CenterPoint().x();
