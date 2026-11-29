@@ -34,11 +34,11 @@
 
 The order puts what defines Lum's look first.
 
-1. [ ] **The open tab line**: spec "Open tab line". Starts at the top of the left window edge, runs at 37 px, wraps the
+1. [x] **The open tab line**: spec "Open tab line". Starts at the top of the left window edge, runs at 37 px, wraps the
        open tab (t=6, r=8), goes back up at the right edge. Edge parts at 30 % opacity. Slides on tab switch (0.42 s),
        appears with 0.55 s delay and is drawn from the left over 2 s. Whole device pixels thick, snapped to the pixel grid.
        Reference: `pixelGrid()`, `tabBump()`, `trackD()`, `strokeMain()`, `strokeEdges()` in `renderer.js`.
-2. [ ] **Colors under the line**: the inside of the open tab, its bottom outward curves, the corner pockets and the strip
+2. [x] **Colors under the line**: the inside of the open tab, its bottom outward curves, the corner pockets and the strip
        under the line all in the page color; the theme color strictly above the line. The page color = the most common
        exact color of the 2 px pixel row right under the tab. Sample only after load + paint, keep the old color while
        loading. Tab text light/dark by that color. Reference: `underShape()`, `setShapes()`, `updateTone()`, the `sample`
