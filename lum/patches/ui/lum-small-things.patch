@@ -1,0 +1,93 @@
+Lum: small things from the spec's "Other" section (checklist item 11).
+
+- Thin overlay scrollbars on pages (Chromium's Fluent overlay scrollbars: thin, rounded,
+  semi-transparent, no arrows), forced on.
+- "New window" links and window.open() open a tab in the same window; Chromium's popup
+  blocker lets them through only right after a user click.
+- The page error screen in the theme color: only the message, the address and the
+  "Try again" button (no icon, details, error code or the offline game). The heading text
+  stays Chromium's own localized one.
+- Shortcuts (Ctrl+T/W/L, Ctrl+Tab, Ctrl+Shift+Tab, F5/Ctrl+R, Alt+Left/Right) are
+  Chromium's defaults.
+
+--- a/chrome/browser/ui/navigator/browser_navigator.cc
++++ b/chrome/browser/ui/navigator/browser_navigator.cc
+@@ -675,6 +675,16 @@ base::WeakPtr<content::NavigationHandle> NavigateImpl(
+   }
+   DCHECK(params->initiating_profile);
+ 
++  // Lum: "new window" links and window.open() open a tab in the same window
++  // (docs/lum-ui-spec.md, "Other"). Chromium's popup blocker already lets them
++  // through only right after a user click.
++  if (params->disposition == WindowOpenDisposition::kNewPopup &&
++      source_browser &&
++      source_browser->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL &&
++      params->app_id.empty()) {
++    params->disposition = WindowOpenDisposition::kNewForegroundTab;
++  }
++
+ #if BUILDFLAG(IS_CHROMEOS)
+   if (params->disposition != WindowOpenDisposition::kNewPopup &&
+       params->disposition != WindowOpenDisposition::kCurrentTab &&
+--- a/components/neterror/resources/neterror.css
++++ b/components/neterror/resources/neterror.css
+@@ -701,3 +701,36 @@ html[dir='rtl'].offline .icon-offline {
+     display: none;
+   }
+ }
++
++/* Lum: "Couldn't open the page" in the theme color, with only the message,
++   the address and "Try again" (docs/lum-ui-spec.md, "Other"). */
++html:not([subframe]) body {
++  background-color: #000 !important;
++  color: #ececec !important;
++}
++#main-frame-error .icon,
++.runner-container,
++#details-button,
++#details,
++.error-code,
++#suggestions-list,
++#diagnose-button,
++#download-button,
++#offline-content-list,
++.nav-wrapper .secondary-button {
++  display: none !important;
++}
++#main-message h1 {
++  color: #ececec !important;
++  font-weight: 300;
++}
++#main-message,
++#main-message p {
++  color: rgba(236, 236, 236, .68) !important;
++}
++#reload-button {
++  background: transparent !important;
++  border: 1px solid rgba(255, 255, 255, .4) !important;
++  border-radius: 8px;
++  color: #ececec !important;
++}
+--- a/ui/native_theme/features/native_theme_features.cc
++++ b/ui/native_theme/features/native_theme_features.cc
+@@ -21,8 +21,9 @@ constexpr base::FeatureParam<ScrollbarMode>::Option kScrollbarModeOptions[] = {
+ constexpr base::FeatureState kOverlayScrollbarFeatureState =
+     base::FEATURE_ENABLED_BY_DEFAULT;
+ #else
++// Lum: thin overlay scrollbars on pages (docs/lum-ui-spec.md, "Other").
+ constexpr base::FeatureState kOverlayScrollbarFeatureState =
+-    base::FEATURE_DISABLED_BY_DEFAULT;
++    base::FEATURE_ENABLED_BY_DEFAULT;
+ #endif
+ 
+ // Controls the scrollbar mode in Blink (i.e. web content) on desktop
+@@ -40,7 +41,8 @@ constexpr base::FeatureState kOverlayScrollbarFeatureState =
+ //   other platforms
+ BASE_FEATURE(kOverlayScrollbar, kOverlayScrollbarFeatureState);
+ constinit const base::FeatureParam<ScrollbarMode> kScrollbarMode{
+-    &kOverlayScrollbar, "mode", ScrollbarMode::kDevice, &kScrollbarModeOptions};
++    &kOverlayScrollbar, "mode", ScrollbarMode::kOverlay,  // Lum
++    &kScrollbarModeOptions};
+ 
+ // Disable to keep scrollbars visible forever once shown, and immediately
+ // update scrollbar states instead of animating. This is used to ensure

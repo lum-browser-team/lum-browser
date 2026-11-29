@@ -1,0 +1,33 @@
+Lum: downloads straight to the Downloads folder (checklist item 12).
+
+- No "Save as" dialog by default (ungoogled-chromium's iridium patch turns it on).
+- No download bubble popping up; the download button is not shown in Lum's bar anyway.
+- The default folder is the system Downloads folder and an existing name gets " (1)",
+  " (2)"... (Chromium's defaults).
+
+--- a/chrome/browser/download/download_prefs.cc
++++ b/chrome/browser/download/download_prefs.cc
+@@ -352,9 +352,11 @@ DownloadPrefs::~DownloadPrefs() = default;
+ // static
+ void DownloadPrefs::RegisterProfilePrefs(
+     user_prefs::PrefRegistrySyncable* registry) {
++  // Lum: downloads go straight to the Downloads folder, without a dialog
++  // (docs/lum-ui-spec.md, "Other").
+   registry->RegisterBooleanPref(
+       prefs::kPromptForDownload,
+-      true,
++      false,
+       user_prefs::PrefRegistrySyncable::SYNCABLE_PREF);
+   registry->RegisterStringPref(prefs::kDownloadExtensionsToOpen, std::string());
+   registry->RegisterListPref(prefs::kDownloadExtensionsToOpenByPolicy, {});
+@@ -365,7 +367,9 @@ void DownloadPrefs::RegisterProfilePrefs(
+   registry->RegisterIntegerPref(policy::policy_prefs::kDownloadRestrictions, 0);
+   // TODO(chlily): Clean up the following two prefs once SysUI integration is
+   // enabled by default.
+-  registry->RegisterBooleanPref(prefs::kDownloadBubblePartialViewEnabled, true);
++  // Lum: nothing is shown for a download (no bubble popping up).
++  registry->RegisterBooleanPref(prefs::kDownloadBubblePartialViewEnabled,
++                                false);
+   registry->RegisterIntegerPref(prefs::kDownloadBubblePartialViewImpressions,
+                                 0);
+ 
