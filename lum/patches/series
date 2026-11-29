@@ -13,3 +13,4 @@ features/search-with-google.patch
 ui/start-page.patch
 ui/lum-bar.patch
 ui/lum-tabs.patch
+ui/lum-open-tab-line.patch
