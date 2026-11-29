@@ -45,7 +45,7 @@ The order puts what defines Lum's look first.
        handler in `main.js`.
 3. [ ] **Hidden mode (the default)**: page in the full window, bar invisible and click-through; appears when the cursor
        enters the top 38 px, stays within 80 px of the top. While shown, the page under it ignores clicks.
-4. [ ] **Plus as an input field** (and Ctrl+T): no tab until Enter, Esc closes it; Ctrl+L behavior; the link/search detection rules.
+4. [x] **Plus as an input field** (and Ctrl+T): no tab until Enter, Esc closes it; Ctrl+L behavior; the link/search detection rules.
 5. [x] **Tab context menu**: *Copy link* (with the "Link copied" message), *Show QR code*, *Close tab*. The QR dialog
        (reuse Chromium's QR generator, our look). **Open:** the menu and the QR dialog still use Chromium's look.
 6. [x] **Drag tabs to reorder**: 5 px threshold, swap past the neighbor's middle, the dragged tab is a solid layer on top
