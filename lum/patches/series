@@ -12,3 +12,4 @@ perf/enable-memory-saver-by-default.patch
 features/search-with-google.patch
 ui/start-page.patch
 ui/lum-bar.patch
+ui/lum-tabs.patch

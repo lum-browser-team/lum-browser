@@ -1,0 +1,626 @@
+Lum: tabs in Lum's bar (docs/lum-ui-spec.md, "Tabs"), next to reload.
+
+- They appear while the cursor is over the bar: each slides in 10 px from the left and fades
+  in over 0.8 s, 45 ms after the previous one. The address fades out (0.2 s, back in 0.7 s)
+  unless the cursor is within 60 px of it or it is being edited.
+- 26 px high, up to 190 px wide, shrinking with many tabs (min 36 px), 2 px apart; favicon
+  15 px + title 12 px/500; inactive tabs dimmed (68 %), full on hover.
+- The close cross shows on hover; middle click closes too. Very many tabs (under 110 px
+  each): icons only, the cross replaces the icon on hover.
+- A plus after the last tab opens a new tab. 120 px stay free on the right for grabbing
+  the window.
+
+Not yet: the line around the open tab, its page color, drag to reorder, the tab menu,
+scrolling with the wheel, the plus as an input field.
+
+--- a/chrome/browser/ui/views/toolbar/BUILD.gn
++++ b/chrome/browser/ui/views/toolbar/BUILD.gn
+@@ -179,6 +179,8 @@ source_set("impl") {
+     "download_button_views.cc",
+     "download_button_views.h",
+     "home_button.cc",
++    "lum_tab_strip.cc",
++    "lum_tab_strip.h",
+     "overflow_button.cc",
+     "overflow_menu.cc",
+     "pinned_action_toolbar_button.cc",
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -89,6 +89,7 @@
+ #include "chrome/browser/ui/views/global_media_controls/media_toolbar_button_view.h"
+ #include "chrome/browser/ui/views/intent_picker_bubble_view.h"
+ #include "chrome/browser/ui/views/location_bar/location_bar_view.h"
++#include "chrome/browser/ui/views/toolbar/lum_tab_strip.h"
+ #include "chrome/browser/ui/views/location_bar/webui_location_bar.h"
+ #include "chrome/browser/ui/views/omnibox/omnibox_view_views.h"
+ #include "ui/gfx/text_utils.h"
+@@ -744,6 +745,13 @@ void ToolbarView::Init() {
+     toolbar_webview_->ToolbarInitialized();
+   }
+ 
++  // Lum: the tabs live in Lum's bar, next to reload. Laid out by hand in
++  // Layout(), over the address.
++  if (browser_->GetType() == BrowserWindowInterface::Type::TYPE_NORMAL) {
++    auto* lum_tabs = AddChildView(std::make_unique<LumTabStrip>(browser_));
++    lum_tabs->SetProperty(views::kViewIgnoredByLayoutKey, true);
++  }
++
+   initialized_ = true;
+ }
+ 
+@@ -1510,7 +1518,8 @@ void LumHideNonLumControls(ToolbarView* toolbar,
+   for (views::View* child : toolbar->children()) {
+     const bool lum_control = child == back || child == forward ||
+                              child == toolbar->reload_button() ||
+-                             child == toolbar->location_bar_view();
++                             child == toolbar->location_bar_view() ||
++                             views::IsViewClass<LumTabStrip>(child);
+     if (!lum_control) {
+       // Zero-sized and fully transparent: some of these paint to their own
+       // layers, which a zero-sized parent does not clip. Not SetVisible(false):
+@@ -1558,6 +1567,13 @@ void ToolbarView::Layout(PassKey) {
+ 
+   if (display_mode_ == DisplayMode::kNormal) {
+     LumHideNonLumControls(this, back_, forward_);
++    for (views::View* child : children()) {
++      if (views::IsViewClass<LumTabStrip>(child) && reload_) {
++        const int x = reload_->bounds().right();
++        static_cast<LumTabStrip*>(child)->LayoutAt(gfx::Point(x, 0),
++                                                   width() - x - 120);
++      }
++    }
+   }
+ }
+ 
+--- /dev/null
++++ b/chrome/browser/ui/views/toolbar/lum_tab_strip.h
+@@ -0,0 +1,81 @@
++// Copyright 2026 The Lum Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_TOOLBAR_LUM_TAB_STRIP_H_
++#define CHROME_BROWSER_UI_VIEWS_TOOLBAR_LUM_TAB_STRIP_H_
++
++#include <memory>
++#include <string>
++
++#include "base/memory/raw_ptr.h"
++#include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/events/event_observer.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/views/view.h"
++
++class BrowserWindowInterface;
++class TabStripModel;
++
++namespace views {
++class EventMonitor;
++}
++
++// Lum: the tabs in Lum's bar (docs/lum-ui-spec.md, "Tabs"), next to reload.
++// They appear while the cursor is over the bar; the address in the middle
++// fades out meanwhile, unless the cursor is near it. Replaces Chromium's tab
++// strip, which Lum does not show.
++class LumTabStrip : public views::View,
++                    public TabStripModelObserver,
++                    public ui::EventObserver {
++  METADATA_HEADER(LumTabStrip, views::View)
++
++ public:
++  explicit LumTabStrip(BrowserWindowInterface* browser);
++  LumTabStrip(const LumTabStrip&) = delete;
++  LumTabStrip& operator=(const LumTabStrip&) = delete;
++  ~LumTabStrip() override;
++
++  // Lays the strip out starting at `origin` (parent coordinates), using at
++  // most `max_width`.
++  void LayoutAt(const gfx::Point& origin, int max_width);
++
++  bool shown() const { return shown_; }
++
++  void ActivateTab(int index);
++  void CloseTab(int index);
++  void NewTab();
++
++  // views::View:
++  void AddedToWidget() override;
++  void RemovedFromWidget() override;
++
++  // TabStripModelObserver:
++  void OnTabStripModelChanged(TabStripModel* tab_strip_model,
++                              const TabStripModelChange& change,
++                              const TabStripSelectionChange& selection) override;
++  void OnTabChangedAt(tabs::TabInterface* tab,
++                      TabChangeType change_type) override;
++
++  // ui::EventObserver:
++  using views::View::OnEvent;
++  void OnEvent(const ui::Event& event) override;
++
++ private:
++  void Rebuild();
++  void UpdateTabs();
++  void UpdateHover();
++  void SetShown(bool shown);
++  void SetAddressShown(bool shown);
++
++  const raw_ptr<BrowserWindowInterface> browser_;
++  const raw_ptr<TabStripModel> model_;
++  std::unique_ptr<views::EventMonitor> event_monitor_;
++  gfx::Point origin_;
++  int max_width_ = 0;
++  bool shown_ = false;
++  bool address_shown_ = true;
++};
++
++#endif  // CHROME_BROWSER_UI_VIEWS_TOOLBAR_LUM_TAB_STRIP_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/toolbar/lum_tab_strip.cc
+@@ -0,0 +1,465 @@
++// Copyright 2026 The Lum Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ui/views/toolbar/lum_tab_strip.h"
++
++#include <algorithm>
++#include <cstdlib>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/no_destructor.h"
++#include "base/time/time.h"
++#include "chrome/app/chrome_command_ids.h"
++#include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tab_ui_helper.h"
++#include "chrome/browser/ui/tabs/tab_enums.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/location_bar/location_bar_view.h"
++#include "chrome/browser/ui/views/omnibox/omnibox_view_views.h"
++#include "chrome/browser/ui/views/toolbar/toolbar_view.h"
++#include "components/tabs/public/tab_interface.h"
++#include "third_party/skia/include/core/SkPathBuilder.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/base/models/image_model.h"
++#include "ui/compositor/layer.h"
++#include "ui/compositor/layer_animator.h"
++#include "ui/display/screen.h"
++#include "ui/events/event.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/font_list.h"
++#include "ui/gfx/geometry/transform.h"
++#include "ui/gfx/text_elider.h"
++#include "ui/gfx/text_utils.h"
++#include "ui/views/animation/animation_builder.h"
++#include "ui/views/event_monitor.h"
++#include "ui/views/widget/widget.h"
++
++namespace {
++
++// Values from Lum Preview (ui-preview/style.css).
++constexpr int kBarHeight = 38;
++constexpr int kTabHeight = 26;
++constexpr int kTabTop = (kBarHeight - kTabHeight) / 2;
++constexpr int kTabMaxWidth = 190;
++constexpr int kTabMinWidth = 36;
++constexpr int kTabGap = 2;
++constexpr int kStripMarginLeft = 4;
++constexpr int kDenseBelow = 110;  // Icons only below this tab width.
++constexpr int kTabPaddingLeft = 10;
++constexpr int kTabPaddingRight = 5;
++constexpr int kTabInnerGap = 8;
++constexpr int kIconSize = 15;
++constexpr int kCloseSize = 20;
++constexpr int kPlusMarginLeft = 2;
++constexpr int kAddressNear = 60;  // The address stays while the cursor is this close.
++
++constexpr SkColor kChrome = SK_ColorWHITE;
++constexpr SkColor kDim = SkColorSetARGB(0xAD, 0xFF, 0xFF, 0xFF);    // 68 %
++constexpr SkColor kHoverFill = SkColorSetARGB(0x1F, 0xFF, 0xFF, 0xFF);  // 12 %
++
++constexpr base::TimeDelta kAppear = base::Milliseconds(800);
++constexpr base::TimeDelta kStagger = base::Milliseconds(45);
++constexpr base::TimeDelta kAddressOut = base::Milliseconds(200);
++constexpr base::TimeDelta kAddressIn = base::Milliseconds(700);
++
++const gfx::FontList& TabFont() {
++  static const base::NoDestructor<gfx::FontList> font(
++      std::vector<std::string>{"Segoe UI Variable", "Segoe UI"},
++      gfx::Font::NORMAL, 12, gfx::Font::Weight::MEDIUM);
++  return *font;
++}
++
++void PrepareLayer(views::View* view) {
++  view->SetPaintToLayer();
++  view->layer()->SetFillsBoundsOpaquely(false);
++}
++
++// Slides in 10 px from the left and fades in (or the reverse).
++void AnimateIn(views::View* view, bool shown, int index, bool animate) {
++  gfx::Transform transform;
++  if (!shown) {
++    transform.Translate(-10, 0);
++  }
++  const float opacity = shown ? 1.0f : 0.0f;
++  if (!animate) {
++    view->layer()->GetAnimator()->StopAnimating();
++    view->layer()->SetOpacity(opacity);
++    view->layer()->SetTransform(transform);
++    return;
++  }
++  views::AnimationBuilder()
++      .SetPreemptionStrategy(
++          ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET)
++      .Once()
++      .At(kStagger * index)
++      .SetDuration(kAppear)
++      .SetOpacity(view, opacity, gfx::Tween::EASE_OUT)
++      .SetTransform(view, transform, gfx::Tween::FAST_OUT_SLOW_IN);
++}
++
++// One tab: favicon + title, no background or border; the close cross shows on
++// hover. Left click opens it, middle click or the cross closes it.
++class LumTab : public views::View {
++  METADATA_HEADER(LumTab, views::View)
++
++ public:
++  explicit LumTab(LumTabStrip* strip) : strip_(strip) { PrepareLayer(this); }
++
++  void SetData(int index,
++               std::u16string title,
++               ui::ImageModel favicon,
++               bool active,
++               bool dense) {
++    index_ = index;
++    title_ = std::move(title);
++    favicon_ = std::move(favicon);
++    active_ = active;
++    dense_ = dense;
++    SchedulePaint();
++  }
++
++  // views::View:
++  void OnPaint(gfx::Canvas* canvas) override {
++    const SkColor color = (active_ || hovered_) ? kChrome : kDim;
++    const bool close_visible = hovered_;
++    const gfx::Rect close = CloseRect();
++
++    if (!(dense_ && close_visible) && !favicon_.IsEmpty()) {
++      const int x = dense_ ? (width() - kIconSize) / 2 : kTabPaddingLeft;
++      const gfx::ImageSkia image = favicon_.Rasterize(GetColorProvider());
++      canvas->DrawImageInt(image, 0, 0, image.width(), image.height(), x,
++                           (height() - kIconSize) / 2, kIconSize, kIconSize,
++                           true);
++    }
++    if (!dense_) {
++      const int title_x = kTabPaddingLeft + kIconSize + kTabInnerGap;
++      const int title_w = close.x() - kTabInnerGap - title_x;
++      if (title_w > 0) {
++        canvas->DrawStringRect(
++            gfx::ElideText(title_, TabFont(), title_w, gfx::ELIDE_TAIL),
++            TabFont(), color, gfx::Rect(title_x, 0, title_w, height()));
++      }
++    }
++    if (close_visible) {
++      if (close_hovered_) {
++        cc::PaintFlags fill;
++        fill.setAntiAlias(true);
++        fill.setColor(kHoverFill);
++        canvas->DrawRoundRect(close, 6, fill);
++      }
++      const gfx::PointF c = gfx::RectF(close).CenterPoint();
++      constexpr float kHalf = 11.0f / 2 * 0.62f;
++      SkPathBuilder path;
++      path.moveTo(c.x() - kHalf, c.y() - kHalf);
++      path.lineTo(c.x() + kHalf, c.y() + kHalf);
++      path.moveTo(c.x() + kHalf, c.y() - kHalf);
++      path.lineTo(c.x() - kHalf, c.y() + kHalf);
++      cc::PaintFlags flags;
++      flags.setAntiAlias(true);
++      flags.setStyle(cc::PaintFlags::kStroke_Style);
++      flags.setStrokeWidth(1.5f);
++      flags.setStrokeCap(cc::PaintFlags::kRound_Cap);
++      flags.setColor(SkColorSetA(kChrome, close_hovered_ ? 0xFF : 0xD9));
++      canvas->DrawPath(path.detach(), flags);
++    }
++  }
++
++  bool OnMousePressed(const ui::MouseEvent& event) override {
++    if (event.IsOnlyLeftMouseButton() &&
++        !CloseRect().Contains(event.location())) {
++      strip_->ActivateTab(index_);
++    }
++    return true;
++  }
++
++  void OnMouseReleased(const ui::MouseEvent& event) override {
++    if (!HitTestPoint(event.location())) {
++      return;
++    }
++    if (event.IsOnlyMiddleMouseButton() ||
++        (event.IsOnlyLeftMouseButton() &&
++         CloseRect().Contains(event.location()))) {
++      strip_->CloseTab(index_);
++    }
++  }
++
++  void OnMouseEntered(const ui::MouseEvent& event) override {
++    hovered_ = true;
++    SchedulePaint();
++  }
++
++  void OnMouseMoved(const ui::MouseEvent& event) override {
++    const bool over_close = CloseRect().Contains(event.location());
++    if (over_close != close_hovered_) {
++      close_hovered_ = over_close;
++      SchedulePaint();
++    }
++  }
++
++  void OnMouseExited(const ui::MouseEvent& event) override {
++    hovered_ = false;
++    close_hovered_ = false;
++    SchedulePaint();
++  }
++
++  std::u16string GetRenderedTooltipText(const gfx::Point& p) const override {
++    return title_;
++  }
++
++ private:
++  gfx::Rect CloseRect() const {
++    if (dense_) {
++      return gfx::Rect((width() - kCloseSize) / 2, (height() - kCloseSize) / 2,
++                       kCloseSize, kCloseSize);
++    }
++    return gfx::Rect(width() - kTabPaddingRight - kCloseSize,
++                     (height() - kCloseSize) / 2, kCloseSize, kCloseSize);
++  }
++
++  const raw_ptr<LumTabStrip> strip_;
++  int index_ = 0;
++  std::u16string title_;
++  ui::ImageModel favicon_;
++  bool active_ = false;
++  bool dense_ = false;
++  bool hovered_ = false;
++  bool close_hovered_ = false;
++};
++
++BEGIN_METADATA(LumTab)
++END_METADATA
++
++// The plus after the last tab: a new tab.
++class LumPlus : public views::View {
++  METADATA_HEADER(LumPlus, views::View)
++
++ public:
++  explicit LumPlus(LumTabStrip* strip) : strip_(strip), tooltip_(u"Ctrl+T") {
++    PrepareLayer(this);
++  }
++
++  void OnPaint(gfx::Canvas* canvas) override {
++    const gfx::PointF c = gfx::RectF(GetLocalBounds()).CenterPoint();
++    constexpr float kHalf = 17.0f * 5.5f / 24.0f;  // "M12 6.5v11M6.5 12h11"
++    SkPathBuilder path;
++    path.moveTo(c.x(), c.y() - kHalf);
++    path.lineTo(c.x(), c.y() + kHalf);
++    path.moveTo(c.x() - kHalf, c.y());
++    path.lineTo(c.x() + kHalf, c.y());
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setStyle(cc::PaintFlags::kStroke_Style);
++    flags.setStrokeWidth(1.7f);
++    flags.setStrokeCap(cc::PaintFlags::kRound_Cap);
++    flags.setColor(SkColorSetA(kChrome, hovered_ ? 0xFF : 0xCC));
++    canvas->DrawPath(path.detach(), flags);
++  }
++
++  bool OnMousePressed(const ui::MouseEvent& event) override {
++    return event.IsOnlyLeftMouseButton();
++  }
++
++  void OnMouseReleased(const ui::MouseEvent& event) override {
++    if (event.IsOnlyLeftMouseButton() && HitTestPoint(event.location())) {
++      strip_->NewTab();
++    }
++  }
++
++  void OnMouseEntered(const ui::MouseEvent& event) override {
++    hovered_ = true;
++    SchedulePaint();
++  }
++
++  void OnMouseExited(const ui::MouseEvent& event) override {
++    hovered_ = false;
++    SchedulePaint();
++  }
++
++  std::u16string GetRenderedTooltipText(const gfx::Point& p) const override {
++    return tooltip_;
++  }
++
++ private:
++  const raw_ptr<LumTabStrip> strip_;
++  std::u16string tooltip_;
++  bool hovered_ = false;
++};
++
++BEGIN_METADATA(LumPlus)
++END_METADATA
++
++}  // namespace
++
++LumTabStrip::LumTabStrip(BrowserWindowInterface* browser)
++    : browser_(browser), model_(browser->GetTabStripModel()) {
++  SetCanProcessEventsWithinSubtree(false);
++  model_->AddObserver(this);
++  Rebuild();
++}
++
++LumTabStrip::~LumTabStrip() {
++  if (model_) {
++    model_->RemoveObserver(this);
++  }
++}
++
++void LumTabStrip::LayoutAt(const gfx::Point& origin, int max_width) {
++  origin_ = origin;
++  max_width_ = std::max(0, max_width);
++  UpdateTabs();
++}
++
++void LumTabStrip::ActivateTab(int index) {
++  if (model_->ContainsIndex(index)) {
++    model_->ActivateTabAt(index);
++  }
++}
++
++void LumTabStrip::CloseTab(int index) {
++  if (model_->ContainsIndex(index)) {
++    model_->CloseWebContentsAt(index, TabCloseTypes::CLOSE_USER_GESTURE);
++  }
++}
++
++void LumTabStrip::NewTab() {
++  chrome::ExecuteCommand(browser_, IDC_NEW_TAB);
++}
++
++void LumTabStrip::AddedToWidget() {
++  event_monitor_ = views::EventMonitor::CreateWindowMonitor(
++      this, GetWidget()->GetNativeWindow(),
++      {ui::EventType::kMouseMoved, ui::EventType::kMouseEntered,
++       ui::EventType::kMouseExited, ui::EventType::kMouseDragged});
++}
++
++void LumTabStrip::RemovedFromWidget() {
++  event_monitor_.reset();
++}
++
++void LumTabStrip::OnTabStripModelChanged(
++    TabStripModel* tab_strip_model,
++    const TabStripModelChange& change,
++    const TabStripSelectionChange& selection) {
++  if (change.type() == TabStripModelChange::kInserted ||
++      change.type() == TabStripModelChange::kRemoved) {
++    Rebuild();
++  } else {
++    UpdateTabs();
++  }
++}
++
++void LumTabStrip::OnTabChangedAt(tabs::TabInterface* tab,
++                                 TabChangeType change_type) {
++  UpdateTabs();
++}
++
++void LumTabStrip::OnEvent(const ui::Event& event) {
++  UpdateHover();
++}
++
++void LumTabStrip::Rebuild() {
++  RemoveAllChildViews();
++  for (int i = 0; i < model_->count(); ++i) {
++    AddChildView(std::make_unique<LumTab>(this));
++  }
++  AddChildView(std::make_unique<LumPlus>(this));
++  for (size_t i = 0; i < children().size(); ++i) {
++    AnimateIn(children()[i], shown_, static_cast<int>(i), /*animate=*/false);
++  }
++  UpdateTabs();
++}
++
++void LumTabStrip::UpdateTabs() {
++  const int count = model_->count();
++  if (static_cast<int>(children().size()) != count + 1) {
++    return;  // Rebuild() is on its way.
++  }
++  const int tabs_space = max_width_ - kStripMarginLeft - kPlusMarginLeft -
++                         kBarHeight - kTabGap * std::max(0, count - 1);
++  const int tab_width =
++      count > 0 ? std::clamp(tabs_space / count, kTabMinWidth, kTabMaxWidth)
++                : 0;
++  const bool dense = tab_width < kDenseBelow;
++
++  int x = kStripMarginLeft;
++  for (int i = 0; i < count; ++i) {
++    auto* tab = static_cast<LumTab*>(children()[i]);
++    tabs::TabInterface* const tab_interface = model_->GetTabAtIndex(i);
++    TabUIHelper* const helper = TabUIHelper::From(tab_interface);
++    tab->SetData(i, helper ? helper->GetTitle() : std::u16string(),
++                 helper ? helper->GetFavicon() : ui::ImageModel(),
++                 i == model_->active_index(), dense);
++    tab->SetBounds(x, kTabTop, tab_width, kTabHeight);
++    x += tab_width + kTabGap;
++  }
++  x += kPlusMarginLeft - (count > 0 ? kTabGap : 0);
++  children()[count]->SetBounds(x, 0, kBarHeight, kBarHeight);
++  x += kBarHeight;
++  SetBounds(origin_.x(), origin_.y(), std::min(x, max_width_), kBarHeight);
++}
++
++void LumTabStrip::UpdateHover() {
++  if (!parent() || !GetWidget()) {
++    return;
++  }
++  const gfx::Point cursor =
++      display::Screen::Get()->GetCursorScreenPoint();
++  const gfx::Rect bar = parent()->GetBoundsInScreen();
++  SetShown(bar.Contains(cursor));
++
++  // The address stays while the cursor is near it or while it is edited.
++  bool keep_address = !shown_;
++  auto* toolbar = static_cast<ToolbarView*>(parent());
++  if (LocationBarView* location_bar = toolbar->location_bar_view()) {
++    OmniboxViewViews* omnibox = location_bar->omnibox_view();
++    if (omnibox && omnibox->HasFocus()) {
++      keep_address = true;
++    } else if (omnibox && shown_) {
++      const gfx::Rect lb = location_bar->GetBoundsInScreen();
++      const int half =
++          gfx::GetStringWidth(omnibox->GetText(), omnibox->GetFontList()) / 2 +
++          kAddressNear;
++      keep_address = std::abs(cursor.x() - lb.CenterPoint().x()) <= half;
++    }
++  }
++  SetAddressShown(keep_address);
++}
++
++void LumTabStrip::SetShown(bool shown) {
++  if (shown == shown_) {
++    return;
++  }
++  shown_ = shown;
++  SetCanProcessEventsWithinSubtree(shown_);
++  for (size_t i = 0; i < children().size(); ++i) {
++    AnimateIn(children()[i], shown_, static_cast<int>(i), /*animate=*/true);
++  }
++}
++
++void LumTabStrip::SetAddressShown(bool shown) {
++  if (shown == address_shown_ || !parent()) {
++    return;
++  }
++  address_shown_ = shown;
++  LocationBarView* location_bar =
++      static_cast<ToolbarView*>(parent())->location_bar_view();
++  if (!location_bar) {
++    return;
++  }
++  if (!location_bar->layer()) {
++    PrepareLayer(location_bar);
++  }
++  views::AnimationBuilder()
++      .SetPreemptionStrategy(
++          ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET)
++      .Once()
++      .SetDuration(shown ? kAddressIn : kAddressOut)
++      .SetOpacity(location_bar, shown ? 1.0f : 0.0f, gfx::Tween::EASE_OUT);
++}
++
++BEGIN_METADATA(LumTabStrip)
++END_METADATA
