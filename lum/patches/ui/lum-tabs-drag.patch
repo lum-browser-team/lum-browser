@@ -1,0 +1,197 @@
+Lum: drag tabs sideways to reorder them (checklist item 6).
+
+- After 5 px of movement the pressed tab follows the cursor (no transition); it swaps
+  places with a neighbor once its middle passes the neighbor's middle. A press without
+  moving is a normal click. The dragged tab is the open one.
+- While dragged it is a solid layer on top: the tab color (page color) with its outline
+  and rounded top corners, nothing shows through it. The open tab line sticks to it
+  without lag.
+- On release it settles into its slot over 0.18 s. No tearing out into a new window.
+
+--- a/chrome/browser/ui/views/toolbar/lum_tab_strip.cc
++++ b/chrome/browser/ui/views/toolbar/lum_tab_strip.cc
+@@ -142,6 +142,30 @@ class LumTab : public views::View {
+     const bool close_visible = hovered_;
+     const gfx::Rect close = CloseRect();
+ 
++    if (strip_->IsDragged(index_)) {
++      // A solid layer on top while dragged (.tab.dragging::before): the tab
++      // color, its outline, rounded top corners; nothing shows through it.
++      SkPathBuilder shape;
++      const float w = width(), h = height(), r = 8;
++      shape.moveTo(0.5f, h);
++      shape.lineTo(0.5f, r);
++      shape.quadTo(0.5f, 0.5f, r, 0.5f);
++      shape.lineTo(w - r, 0.5f);
++      shape.quadTo(w - 0.5f, 0.5f, w - 0.5f, r);
++      shape.lineTo(w - 0.5f, h);
++      const SkPath path = shape.detach();
++      cc::PaintFlags fill;
++      fill.setAntiAlias(true);
++      fill.setColor(strip_->page_color());
++      canvas->DrawPath(path, fill);
++      cc::PaintFlags outline;
++      outline.setAntiAlias(true);
++      outline.setStyle(cc::PaintFlags::kStroke_Style);
++      outline.setStrokeWidth(1.0f);
++      outline.setColor(kTrack);
++      canvas->DrawPath(path, outline);
++    }
++
+     if (!(dense_ && close_visible) && !favicon_.IsEmpty()) {
+       const int x = dense_ ? (width() - kIconSize) / 2 : kTabPaddingLeft;
+       const gfx::ImageSkia image = favicon_.Rasterize(GetColorProvider());
+@@ -186,12 +210,24 @@ class LumTab : public views::View {
+     if (event.IsOnlyLeftMouseButton() &&
+         !CloseRect().Contains(event.location())) {
+       strip_->ActivateTab(index_);
++      strip_->DragPress(index_, x() + event.x());
+     }
+     return true;
+   }
+ 
++  bool OnMouseDragged(const ui::MouseEvent& event) override {
++    if (event.IsOnlyLeftMouseButton()) {
++      strip_->DragMove(x() + event.x());
++    }
++    return true;
++  }
++
++  void OnMouseCaptureLost() override { strip_->DragEnd(); }
++
+   void OnMouseReleased(const ui::MouseEvent& event) override {
+-    if (!HitTestPoint(event.location())) {
++    const bool was_dragged = strip_->IsDragged(index_);
++    strip_->DragEnd();
++    if (was_dragged || !HitTestPoint(event.location())) {
+       return;
+     }
+     if (event.IsOnlyMiddleMouseButton() ||
+@@ -678,6 +714,76 @@ void LumTabStrip::LayoutAt(const gfx::Point& origin, int max_width) {
+   UpdateTabs();
+ }
+ 
++void LumTabStrip::DragPress(int index, int x) {
++  drag_index_ = index;
++  drag_press_x_ = x;
++  drag_active_ = false;
++  if (index >= 0 && static_cast<size_t>(index) + 1 < children().size()) {
++    drag_grab_ = x - children()[index]->x();
++  }
++}
++
++void LumTabStrip::DragMove(int x) {
++  if (drag_index_ < 0 || drag_index_ >= model_->count()) {
++    return;
++  }
++  // After 5 px of movement the tab follows the cursor.
++  if (!drag_active_) {
++    if (std::abs(x - drag_press_x_) <= 5) {
++      return;
++    }
++    drag_active_ = true;
++  }
++  views::View* tab = children()[drag_index_];
++  const int min_x = kStripMarginLeft;
++  const int max_x =
++      kStripMarginLeft + std::max(0, region_width_ - tab->width());
++  drag_x_ = std::clamp(x - drag_grab_, min_x, max_x);
++  // Swap with a neighbor once the tab's middle passes the neighbor's middle.
++  const int center = drag_x_ + tab->width() / 2;
++  const int step = tab->width() + kTabGap;
++  const int slot_left = kStripMarginLeft - scroll_ + drag_index_ * step;
++  int target = drag_index_;
++  if (center > slot_left + step + tab->width() / 2 &&
++      drag_index_ + 1 < model_->count()) {
++    target = drag_index_ + 1;
++  } else if (center < slot_left - step + tab->width() / 2 &&
++             drag_index_ > 0) {
++    target = drag_index_ - 1;
++  }
++  if (target != drag_index_) {
++    const int from = drag_index_;
++    drag_index_ = target;
++    model_->MoveWebContentsAt(from, target, /*select_after_move=*/true);
++  }
++  UpdateTabs();
++}
++
++void LumTabStrip::DragEnd() {
++  const bool was_active = drag_active_;
++  const int index = drag_index_;
++  drag_active_ = false;
++  drag_index_ = -1;
++  if (!was_active || index < 0 ||
++      static_cast<size_t>(index) + 1 >= children().size()) {
++    return;
++  }
++  // Settle into the slot over 0.18 s.
++  views::View* tab = children()[index];
++  const int from_x = tab->x();
++  UpdateTabs();
++  gfx::Transform start;
++  start.Translate(from_x - tab->x(), 0);
++  tab->layer()->SetTransform(start);
++  views::AnimationBuilder()
++      .SetPreemptionStrategy(
++          ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET)
++      .Once()
++      .SetDuration(base::Milliseconds(180))
++      .SetTransform(tab, gfx::Transform(), gfx::Tween::EASE_IN_OUT);
++  tab->SchedulePaint();
++}
++
+ void LumTabStrip::ActivateTab(int index) {
+   if (model_->ContainsIndex(index)) {
+     model_->ActivateTabAt(index);
+@@ -910,7 +1016,8 @@ void LumTabStrip::UpdateLine(bool animate) {
+   const int active = model_->active_index();
+   const std::optional<LumOpenTabLine::Edges> edges = ActiveTabEdges(line_view);
+   // Slide only when the open tab changed while the tabs are shown.
+-  line_view->SetTab(edges, animate && shown_ && active != line_tab_index_);
++  line_view->SetTab(edges, animate && shown_ && active != line_tab_index_ &&
++                              !drag_active_);
+   line_tab_index_ = active;
+ }
+ 
+@@ -989,7 +1096,11 @@ void LumTabStrip::UpdateTabs() {
+     tab->SetData(i, helper ? helper->GetTitle() : std::u16string(),
+                  helper ? helper->GetFavicon() : ui::ImageModel(),
+                  i == model_->active_index(), dense);
+-    tab->SetBounds(x, kTabTop, tab_width, kTabHeight);
++    tab->SetBounds(IsDragged(i) ? drag_x_ : x, kTabTop, tab_width, kTabHeight);
++    if (IsDragged(i)) {
++      tab->layer()->parent()->StackAtTop(tab->layer());
++      tab->SchedulePaint();
++    }
+     gfx::Rect clip = tab->bounds();
+     clip.Intersect(region);
+     clip.Offset(-tab->x(), -tab->y());
+--- a/chrome/browser/ui/views/toolbar/lum_tab_strip.h
++++ b/chrome/browser/ui/views/toolbar/lum_tab_strip.h
+@@ -65,6 +65,13 @@ class LumTabStrip : public views::View,
+   std::optional<std::pair<float, float>> ActiveTabEdges(
+       const views::View* target);
+ 
++  // Dragging a tab sideways to reorder (docs/lum-ui-spec.md, "Tabs"). `x` in
++  // this view's coordinates.
++  void DragPress(int index, int x);
++  void DragMove(int x);
++  void DragEnd();
++  bool IsDragged(int index) const { return drag_active_ && index == drag_index_; }
++
+   void ActivateTab(int index);
+   void CloseTab(int index);
+   void NewTab();
+@@ -114,6 +121,11 @@ class LumTabStrip : public views::View,
+   bool address_shown_ = true;
+   int line_tab_index_ = -1;
+   // Tabs that do not fit scroll horizontally (mouse wheel); the plus stays.
++  int drag_index_ = -1;
++  int drag_press_x_ = 0;
++  int drag_grab_ = 0;   // Cursor x minus the tab's left when pressed.
++  int drag_x_ = 0;      // The dragged tab's left while dragging.
++  bool drag_active_ = false;
+   int scroll_ = 0;
+   int overflow_ = 0;
+   int region_width_ = 0;

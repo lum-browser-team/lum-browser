@@ -17,3 +17,5 @@ ui/lum-open-tab-line.patch
 ui/lum-tab-page-color.patch
 ui/lum-downloads.patch
 ui/lum-small-things.patch
+ui/lum-tabs-wheel-scroll.patch
+ui/lum-tabs-drag.patch

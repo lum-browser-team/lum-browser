@@ -1,0 +1,141 @@
+Lum: the mouse wheel scrolls the tabs when they do not fit (checklist item 7).
+
+- When even the minimum tab width (36 px) does not fit, the tabs scroll horizontally inside
+  their region with the mouse wheel and are clipped to it; the plus stays visible right
+  after the region (120 px stay free on the right for grabbing the window).
+- The open tab is scrolled into view when it changes.
+- The open tab line and the tab fill follow the visible region (a scrolled-out open tab
+  gives a straight line, activeEdges() in renderer.js).
+
+--- a/chrome/browser/ui/views/toolbar/lum_tab_strip.cc
++++ b/chrome/browser/ui/views/toolbar/lum_tab_strip.cc
+@@ -694,6 +694,32 @@ void LumTabStrip::NewTab() {
+   chrome::ExecuteCommand(browser_, IDC_NEW_TAB);
+ }
+ 
++bool LumTabStrip::OnMouseWheel(const ui::MouseWheelEvent& event) {
++  if (overflow_ <= 0) {
++    return false;
++  }
++  const int delta = event.x_offset() != 0 ? event.x_offset() : event.y_offset();
++  scroll_ = std::clamp(scroll_ - delta, 0, overflow_);
++  UpdateTabs();
++  return true;
++}
++
++void LumTabStrip::ScrollActiveIntoView() {
++  const int active = model_->active_index();
++  if (active < 0 || static_cast<size_t>(active) >= children().size() - 1) {
++    return;
++  }
++  const views::View* tab = children()[active];
++  const int left = tab->x() + scroll_ - kStripMarginLeft;
++  const int right = left + tab->width();
++  if (left < scroll_) {
++    scroll_ = left;
++  } else if (right > scroll_ + region_width_) {
++    scroll_ = right - region_width_;
++  }
++  UpdateTabs();
++}
++
+ void LumTabStrip::AddedToWidget() {
+   base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+       FROM_HERE, base::BindOnce(&LumTabStrip::CreateLine,
+@@ -743,8 +769,8 @@ std::optional<std::pair<float, float>> LumTabStrip::ActiveTabEdges(
+   const gfx::Point strip_origin =
+       views::View::ConvertPointToTarget(this, target, gfx::Point());
+   const views::View* tab = children()[active];
+-  const float min_left = strip_origin.x();
+-  const float max_right = strip_origin.x() + width();
++  const float min_left = strip_origin.x() + kStripMarginLeft;
++  const float max_right = min_left + region_width_;
+   const float left = strip_origin.x() + tab->x();
+   const float right = left + tab->width();
+   if (right <= min_left + 12 || left >= max_right - 12) {
+@@ -882,20 +908,7 @@ void LumTabStrip::UpdateLine(bool animate) {
+   // The open tab's edges, clipped to the tabs; a tab that is (almost) not
+   // visible gives a straight line (activeEdges() in renderer.js).
+   const int active = model_->active_index();
+-  std::optional<LumOpenTabLine::Edges> edges;
+-  if (active >= 0 && static_cast<size_t>(active) < children().size() - 1) {
+-    const gfx::Point strip_origin =
+-        views::View::ConvertPointToTarget(this, line_view, gfx::Point());
+-    const views::View* tab = children()[active];
+-    const float min_left = strip_origin.x();
+-    const float max_right = strip_origin.x() + width();
+-    const float left = strip_origin.x() + tab->x();
+-    const float right = left + tab->width();
+-    if (right > min_left + 12 && left < max_right - 12) {
+-      edges = LumOpenTabLine::Edges(std::max(min_left, left),
+-                                    std::min(max_right, right));
+-    }
+-  }
++  const std::optional<LumOpenTabLine::Edges> edges = ActiveTabEdges(line_view);
+   // Slide only when the open tab changed while the tabs are shown.
+   line_view->SetTab(edges, animate && shown_ && active != line_tab_index_);
+   line_tab_index_ = active;
+@@ -923,6 +936,7 @@ void LumTabStrip::OnTabStripModelChanged(
+   }
+   if (selection.active_tab_changed()) {
+     OnActiveContentsChanged();
++    ScrollActiveIntoView();
+   }
+ }
+ 
+@@ -959,7 +973,15 @@ void LumTabStrip::UpdateTabs() {
+                 : 0;
+   const bool dense = tab_width < kDenseBelow;
+ 
+-  int x = kStripMarginLeft;
++  // When the tabs do not fit, they scroll inside their region and are clipped
++  // to it; the plus stays right after the region.
++  region_width_ = std::max(0, tabs_space + kTabGap * std::max(0, count - 1));
++  const int total = count * tab_width + kTabGap * std::max(0, count - 1);
++  overflow_ = std::max(0, total - region_width_);
++  scroll_ = std::clamp(scroll_, 0, overflow_);
++  const gfx::Rect region(kStripMarginLeft, 0, region_width_, kBarHeight);
++
++  int x = kStripMarginLeft - scroll_;
+   for (int i = 0; i < count; ++i) {
+     auto* tab = static_cast<LumTab*>(children()[i]);
+     tabs::TabInterface* const tab_interface = model_->GetTabAtIndex(i);
+@@ -968,9 +990,15 @@ void LumTabStrip::UpdateTabs() {
+                  helper ? helper->GetFavicon() : ui::ImageModel(),
+                  i == model_->active_index(), dense);
+     tab->SetBounds(x, kTabTop, tab_width, kTabHeight);
++    gfx::Rect clip = tab->bounds();
++    clip.Intersect(region);
++    clip.Offset(-tab->x(), -tab->y());
++    tab->layer()->SetClipRect(clip);
++    tab->SetCanProcessEventsWithinSubtree(!clip.IsEmpty());
+     x += tab_width + kTabGap;
+   }
+-  x += kPlusMarginLeft - (count > 0 ? kTabGap : 0);
++  x = kStripMarginLeft + std::min(total, region_width_);
++  x += kPlusMarginLeft;
+   children()[count]->SetBounds(x, 0, kBarHeight, kBarHeight);
+   x += kBarHeight;
+   SetBounds(origin_.x(), origin_.y(), std::min(x, max_width_), kBarHeight);
+--- a/chrome/browser/ui/views/toolbar/lum_tab_strip.h
++++ b/chrome/browser/ui/views/toolbar/lum_tab_strip.h
+@@ -70,6 +70,7 @@ class LumTabStrip : public views::View,
+   void NewTab();
+ 
+   // views::View:
++  bool OnMouseWheel(const ui::MouseWheelEvent& event) override;
+   void AddedToWidget() override;
+   void RemovedFromWidget() override;
+ 
+@@ -112,6 +113,11 @@ class LumTabStrip : public views::View,
+   bool shown_ = false;
+   bool address_shown_ = true;
+   int line_tab_index_ = -1;
++  // Tabs that do not fit scroll horizontally (mouse wheel); the plus stays.
++  int scroll_ = 0;
++  int overflow_ = 0;
++  int region_width_ = 0;
++  void ScrollActiveIntoView();
+   // The open tab line, owned by the BrowserView (it spans the whole window).
+   views::ViewTracker line_tracker_;
+   // The open tab's inside in the page color, under the tabs.
