@@ -1,0 +1,13 @@
+Lum: the start page hint in the middle of the field; typed text starts at the left.
+
+--- a/chrome/browser/resources/new_tab_page_third_party/new_tab_page_third_party.html
++++ b/chrome/browser/resources/new_tab_page_third_party/new_tab_page_third_party.html
+@@ -66,6 +66,8 @@
+         padding: 0;
+       }
+       input::placeholder { color: var(--ph); }
++      /* The hint sits in the middle; typed text starts at the left. */
++      input:placeholder-shown { text-align: center; }
+       input:focus { outline: none; }
+       .act {
+         background: transparent;

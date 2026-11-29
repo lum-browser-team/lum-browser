@@ -1,0 +1,711 @@
+Lum: the settings panel from Lum Preview (index.html #panel, style.css .panel).
+
+The settings button opens a panel (300 px, 14 px padding, panel colors from the theme):
+- Theme: 10 swatches in two rows of 5 (Black, Graphite, Gray, Light gray, White, Mint,
+  Sky, Lavender, Rose and a custom color from the system color picker), the chosen one
+  ringed, its name in the title.
+- Style: Round / Square. Window buttons: Colored / Plain. Bar: Hidden / Clear / Always /
+  Full (segment buttons with the mockup's icons).
+The choices are saved in the profile (lum.theme, lum.style, lum.window_buttons, lum.bar),
+win over the chrome://flags values and apply right away (colors recomputed, bar mode
+relaid out). Click outside closes the panel.
+
+The designer's own settings look is still to come (docs/lum-ui-spec.md, "Settings"); this
+is the mockup's temporary panel, at Bartek's request.
+
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -118,6 +118,13 @@ void RegisterBrowserUserPrefs(user_prefs::PrefRegistrySyncable* registry) {
+       user_prefs::PrefRegistrySyncable::SYNCABLE_PREF;
+ #endif
+ 
++  // Lum: the settings panel options (theme, style, window buttons, bar mode).
++  // Empty = the default (or the chrome://flags value).
++  for (const char* name :
++       {"lum.theme", "lum.style", "lum.window_buttons", "lum.bar"}) {
++    registry->RegisterStringPref(name, std::string());
++  }
++
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+   registry->RegisterIntegerPref(prefs::kSessionRestoreInfoBarTimesShown, 0);
+ #endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+--- a/chrome/browser/ui/lum_theme.h
++++ b/chrome/browser/ui/lum_theme.h
+@@ -19,10 +19,29 @@
+ 
+ namespace lum {
+ 
++// Values chosen in Lum's settings panel (saved in the profile); they win over
++// the chrome://flags values.
++struct Options {
++  std::string theme;
++  std::string style;
++  std::string window_buttons;
++  std::string bar;
++};
++
++inline Options& GetOptions() {
++  static Options options;
++  return options;
++}
++
++inline std::string Option(const std::string& chosen, const char* flag) {
++  return !chosen.empty()
++             ? chosen
++             : base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(flag);
++}
++
+ // The bar above the line and the new tab background share this color.
+ inline SkColor ThemeColor() {
+-  const std::string value =
+-      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lum-theme");
++  const std::string value = Option(GetOptions().theme, "lum-theme");
+   struct Named {
+     const char* name;
+     SkColor color;
+@@ -32,6 +51,7 @@ inline SkColor ThemeColor() {
+       {"graphite", SkColorSetRGB(0x1C, 0x1D, 0x20)},
+       {"gray", SkColorSetRGB(0x3A, 0x3B, 0x40)},
+       {"light-gray", SkColorSetRGB(0xDF, 0xE0, 0xE3)},
++      {"silver", SkColorSetRGB(0xDF, 0xE0, 0xE3)},
+       {"white", SkColorSetRGB(0xFA, 0xFA, 0xFA)},
+       {"mint", SkColorSetRGB(0xCF, 0xEB, 0xDD)},
+       {"sky", SkColorSetRGB(0xCF, 0xE3, 0xF3)},
+@@ -67,14 +87,12 @@ inline bool ThemeIsLight() {
+ 
+ // Style "Square": no rounding in the bar (tabs, line, window buttons).
+ inline bool SquareStyle() {
+-  return base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
+-             "lum-style") == "square";
++  return Option(GetOptions().style, "lum-style") == "square";
+ }
+ 
+ // Window buttons "Plain": the same color as the other icons.
+ inline bool PlainWindowButtons() {
+-  return base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
+-             "lum-window-buttons") == "plain";
++  return Option(GetOptions().window_buttons, "lum-window-buttons") == "plain";
+ }
+ 
+ // Bar colors (--chrome, --dim, --hov, --track in ui-preview/style.css).
+@@ -99,8 +117,7 @@ inline SkColor BarTrack() {
+ enum class BarMode { kHidden, kClear, kAlways, kFull };
+ 
+ inline BarMode GetBarMode() {
+-  const std::string value =
+-      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lum-bar");
++  const std::string value = Option(GetOptions().bar, "lum-bar");
+   if (value == "clear") {
+     return BarMode::kClear;
+   }
+--- a/chrome/browser/ui/views/toolbar/lum_tab_strip.cc
++++ b/chrome/browser/ui/views/toolbar/lum_tab_strip.cc
+@@ -22,6 +22,16 @@
+ #include "base/strings/utf_string_conversions.h"
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/chrome_pages.h"
++#include "chrome/browser/profiles/profile.h"
++#include "components/prefs/pref_service.h"
++#include "base/strings/stringprintf.h"
++#include "ui/aura/window.h"
++#include "ui/aura/window_tree_host.h"
++#include "ui/color/color_provider_manager.h"
++#include "ui/native_theme/native_theme.h"
++#include "ui/views/bubble/bubble_dialog_delegate_view.h"
++#include <windows.h>
++#include <commdlg.h>
+ #include "chrome/browser/ui/lum_theme.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/navigator/browser_navigator.h"
+@@ -512,7 +522,9 @@ class LumSettingsButton : public views::View {
+   void OnMouseReleased(const ui::MouseEvent& event) override {
+     LumPress(this, false, 0.8f);
+     if (event.IsOnlyLeftMouseButton() && HitTestPoint(event.location())) {
+-      chrome::ShowSettings(browser_);
++      if (LumTabStrip* strip = LumTabStrip::FromBrowser(browser_)) {
++        strip->ToggleSettingsPanel(this);
++      }
+     }
+   }
+ 
+@@ -1050,6 +1062,415 @@ class LumButtonFeedback : public ui::EventHandler {
+ 
+ namespace {
+ 
++// Settings panel colors (--panel-bg, --panel-ink, --panel-line, --seg-bg,
++// --seg-on in ui-preview/style.css), dark or light with the theme.
++SkColor PanelBg() {
++  return lum::ThemeIsLight() ? SkColorSetARGB(0xE6, 0xFC, 0xFC, 0xFC)
++                             : SkColorSetARGB(0xD1, 0x16, 0x17, 0x1A);
++}
++SkColor PanelInk() {
++  return lum::ThemeIsLight() ? SkColorSetRGB(0x16, 0x18, 0x1B)
++                             : SkColorSetRGB(0xED, 0xEE, 0xF0);
++}
++SkColor SegBg() {
++  return lum::ThemeIsLight() ? SkColorSetARGB(0x0D, 0, 0, 0)
++                             : SkColorSetARGB(0x12, 0xFF, 0xFF, 0xFF);
++}
++SkColor SegOn() {
++  return lum::ThemeIsLight() ? SK_ColorWHITE
++                             : SkColorSetARGB(0x29, 0xFF, 0xFF, 0xFF);
++}
++
++const gfx::FontList& PanelFont(int size) {
++  static const base::NoDestructor<gfx::FontList> f11(
++      std::vector<std::string>{"Segoe UI Variable", "Segoe UI"},
++      gfx::Font::NORMAL, 11, gfx::Font::Weight::MEDIUM);
++  static const base::NoDestructor<gfx::FontList> f13(
++      std::vector<std::string>{"Segoe UI Variable", "Segoe UI"},
++      gfx::Font::NORMAL, 13, gfx::Font::Weight::MEDIUM);
++  return size == 11 ? *f11 : *f13;
++}
++
++struct ThemeSwatch {
++  const char* id;
++  const char16_t* name;
++  SkColor color;
++};
++constexpr ThemeSwatch kSwatches[] = {
++    {"black", u"Black", SkColorSetRGB(0x00, 0x00, 0x00)},
++    {"graphite", u"Graphite", SkColorSetRGB(0x1C, 0x1D, 0x20)},
++    {"gray", u"Gray", SkColorSetRGB(0x3A, 0x3B, 0x40)},
++    {"silver", u"Light gray", SkColorSetRGB(0xDF, 0xE0, 0xE3)},
++    {"white", u"White", SkColorSetRGB(0xFA, 0xFA, 0xFA)},
++    {"mint", u"Mint", SkColorSetRGB(0xCF, 0xEB, 0xDD)},
++    {"sky", u"Sky", SkColorSetRGB(0xCF, 0xE3, 0xF3)},
++    {"lavender", u"Lavender", SkColorSetRGB(0xDC, 0xD3, 0xF2)},
++    {"rose", u"Rose", SkColorSetRGB(0xF3, 0xD3, 0xDE)},
++};
++
++std::string CurrentTheme() {
++  const std::string value = lum::Option(lum::GetOptions().theme, "lum-theme");
++  if (value == "light-gray") {
++    return "silver";
++  }
++  return value.empty() ? "black" : value;
++}
++
++// One clickable item of the panel (a swatch or a segment button).
++class LumPanelItem : public views::View {
++  METADATA_HEADER(LumPanelItem, views::View)
++
++ public:
++  using Painter = base::RepeatingCallback<void(gfx::Canvas*, const gfx::Rect&,
++                                               bool hovered)>;
++
++  LumPanelItem(Painter painter, base::RepeatingClosure clicked)
++      : painter_(std::move(painter)), clicked_(std::move(clicked)) {
++    PrepareLayer(this);
++  }
++
++  void OnPaint(gfx::Canvas* canvas) override {
++    painter_.Run(canvas, GetLocalBounds(), hovered_);
++  }
++  bool OnMousePressed(const ui::MouseEvent& event) override {
++    if (event.IsOnlyLeftMouseButton()) {
++      LumPress(this, true, 0.92f);
++    }
++    return event.IsOnlyLeftMouseButton();
++  }
++  void OnMouseReleased(const ui::MouseEvent& event) override {
++    LumPress(this, false, 0.92f);
++    if (event.IsOnlyLeftMouseButton() && HitTestPoint(event.location())) {
++      clicked_.Run();
++    }
++  }
++  void OnMouseEntered(const ui::MouseEvent& event) override {
++    hovered_ = true;
++    SchedulePaint();
++  }
++  void OnMouseExited(const ui::MouseEvent& event) override {
++    hovered_ = false;
++    SchedulePaint();
++  }
++
++ private:
++  Painter painter_;
++  base::RepeatingClosure clicked_;
++  bool hovered_ = false;
++};
++
++BEGIN_METADATA(LumPanelItem)
++END_METADATA
++
++// A 15 px icon from a 24 px viewBox (stroke 1.6), for the segment buttons.
++void PaintSegIcon(gfx::Canvas* canvas,
++                  const gfx::PointF& origin,
++                  const std::string& kind,
++                  SkColor ink) {
++  const float s = 15.0f / 24.0f;
++  const auto P = [&](float x, float y) {
++    return SkPoint::Make(origin.x() + x * s, origin.y() + y * s);
++  };
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  flags.setStyle(cc::PaintFlags::kStroke_Style);
++  flags.setStrokeWidth(1.6f * s);
++  flags.setStrokeCap(cc::PaintFlags::kRound_Cap);
++  flags.setStrokeJoin(cc::PaintFlags::kRound_Join);
++  flags.setColor(ink);
++  const auto line = [&](float x1, float y1, float x2, float y2, float alpha) {
++    SkPathBuilder p;
++    p.moveTo(P(x1, y1));
++    p.lineTo(P(x2, y2));
++    cc::PaintFlags f = flags;
++    f.setColor(SkColorSetA(ink, static_cast<SkAlpha>(255 * alpha)));
++    canvas->DrawPath(p.detach(), f);
++  };
++  const auto rect = [&](float x, float y, float w, float h, float r) {
++    canvas->DrawRoundRect(
++        gfx::RectF(origin.x() + x * s, origin.y() + y * s, w * s, h * s),
++        r * s, flags);
++  };
++  if (kind == "round") {
++    rect(4, 6, 16, 12, 5);
++  } else if (kind == "square") {
++    rect(4, 6, 16, 12, 0);
++  } else if (kind == "color" || kind == "plain") {
++    const SkColor dots[3] = {SkColorSetRGB(0x3D, 0xDC, 0x84),
++                             SkColorSetRGB(0xF5, 0xC5, 0x42),
++                             SkColorSetRGB(0xFF, 0x5F, 0x57)};
++    for (int i = 0; i < 3; ++i) {
++      cc::PaintFlags dot;
++      dot.setAntiAlias(true);
++      dot.setColor(kind == "color" ? dots[i] : ink);
++      canvas->DrawCircle(gfx::PointF(origin.x() + (5 + 7 * i) * s,
++                                     origin.y() + 12 * s),
++                         (kind == "color" ? 4.5f : 2.4f) * s / 2, dot);
++    }
++  } else if (kind == "hidden") {
++    line(4, 7, 20, 7, 1);
++    SkPathBuilder p;
++    p.moveTo(P(8, 12));
++    p.lineTo(P(12, 16));
++    p.lineTo(P(16, 12));
++    cc::PaintFlags f = flags;
++    f.setColor(SkColorSetA(ink, 0xB3));
++    canvas->DrawPath(p.detach(), f);
++  } else if (kind == "clear") {
++    line(4, 7, 20, 7, 1);
++    line(4, 11, 20, 11, .35f);
++    line(4, 15, 20, 15, .35f);
++  } else {  // "always", "full"
++    rect(4, 5, 16, 14, 2.5f);
++    line(4, 9.5f, 20, 9.5f, 1);
++    if (kind == "full") {
++      line(7, 7.3f, 11, 7.3f, .8f);
++    }
++  }
++}
++
++}  // namespace
++
++// Lum: the settings panel, as in Lum Preview (index.html #panel, style.css
++// .panel): 300 px wide, 14 px padding; Theme (10 swatches in two rows of 5,
++// the last one a custom color), Style, Window buttons, Bar.
++class LumSettingsPanel : public views::View {
++  METADATA_HEADER(LumSettingsPanel, views::View)
++
++ public:
++  explicit LumSettingsPanel(LumTabStrip* strip) : strip_(strip) { Build(); }
++
++  void Build() {
++    RemoveAllChildViews();
++    titles_.clear();
++    int y = kPad;
++    const auto title = [&](std::u16string text) {
++      if (!titles_.empty()) {
++        y += 18 - 10;
++      }
++      titles_.push_back({std::move(text), y});
++      y += 11 + 10;
++    };
++    // Theme.
++    std::u16string theme_name;
++    for (const ThemeSwatch& swatch : kSwatches) {
++      if (CurrentTheme() == swatch.id) {
++        theme_name = swatch.name;
++      }
++    }
++    if (theme_name.empty()) {
++      theme_name = u"Custom";
++    }
++    title(u"THEME \u00b7 " + base::ToUpperASCII(theme_name));
++    for (int i = 0; i < 10; ++i) {
++      const int row = i / 5, col = i % 5;
++      const int x = kPad + col * (kInner - 32) / 4;
++      const int sy = y + row * (32 + 8);
++      const bool custom = i == 9;
++      const std::string id = custom ? std::string("custom") : kSwatches[i].id;
++      const SkColor color = custom ? CustomColor() : kSwatches[i].color;
++      const bool selected =
++          custom ? CurrentTheme().starts_with("#") : CurrentTheme() == id;
++      auto* item = AddChildView(std::make_unique<LumPanelItem>(
++          base::BindRepeating(
++              [](SkColor color, bool selected, bool custom, gfx::Canvas* canvas,
++                 const gfx::Rect& bounds, bool hovered) {
++                const gfx::PointF c = gfx::RectF(bounds).CenterPoint();
++                const float scale = hovered ? 1.08f : 1.0f;
++                cc::PaintFlags fill;
++                fill.setAntiAlias(true);
++                fill.setColor(color);
++                if (lum::SquareStyle()) {
++                  canvas->DrawRect(gfx::RectF(c.x() - 12 * scale,
++                                              c.y() - 12 * scale, 24 * scale,
++                                              24 * scale),
++                                   fill);
++                } else {
++                  canvas->DrawCircle(c, 12 * scale, fill);
++                }
++                cc::PaintFlags edge;
++                edge.setAntiAlias(true);
++                edge.setStyle(cc::PaintFlags::kStroke_Style);
++                edge.setStrokeWidth(1);
++                edge.setColor(SkColorSetARGB(0x80, 0x80, 0x80, 0x80));
++                canvas->DrawCircle(c, 11.5f * scale, edge);
++                if (custom) {
++                  // A small "+" marks the custom color.
++                  cc::PaintFlags plus = edge;
++                  plus.setColor(lum::IsLight(color) ? SK_ColorBLACK
++                                                    : SK_ColorWHITE);
++                  plus.setStrokeWidth(1.4f);
++                  canvas->DrawLine(gfx::PointF(c.x() - 4, c.y()),
++                                   gfx::PointF(c.x() + 4, c.y()), plus);
++                  canvas->DrawLine(gfx::PointF(c.x(), c.y() - 4),
++                                   gfx::PointF(c.x(), c.y() + 4), plus);
++                }
++                if (selected) {
++                  cc::PaintFlags ring = edge;
++                  ring.setStrokeWidth(2);
++                  ring.setColor(PanelInk());
++                  canvas->DrawCircle(c, 15, ring);
++                }
++              },
++              color, selected, custom),
++          base::BindRepeating(&LumSettingsPanel::PickTheme,
++                              base::Unretained(this), id)));
++      item->SetBounds(x, sy, 32, 32);
++    }
++    y += 32 + 8 + 32;
++    // Segments.
++    const auto seg = [&](std::u16string name,
++                         std::vector<std::pair<std::string, std::u16string>> items,
++                         const std::string& pref, const std::string& current,
++                         bool grid) {
++      title(std::move(name));
++      const int rows = grid ? 2 : 1;
++      const int cols = grid ? 2 : static_cast<int>(items.size());
++      segs_.push_back({gfx::Rect(kPad, y, kInner, 4 + rows * 36)});
++      const int bw = (kInner - 8 - 4 * (cols - 1)) / cols;
++      for (size_t i = 0; i < items.size(); ++i) {
++        const int r = grid ? static_cast<int>(i) / 2 : 0;
++        const int c = grid ? static_cast<int>(i) % 2 : static_cast<int>(i);
++        const std::string value = items[i].first;
++        const std::u16string label = items[i].second;
++        const bool on = value == current;
++        auto* item = AddChildView(std::make_unique<LumPanelItem>(
++            base::BindRepeating(
++                [](std::string value, std::u16string label, bool on, bool grid,
++                   gfx::Canvas* canvas, const gfx::Rect& bounds, bool hovered) {
++                  if (on) {
++                    cc::PaintFlags bg;
++                    bg.setAntiAlias(true);
++                    bg.setColor(SegOn());
++                    canvas->DrawRoundRect(gfx::RectF(bounds),
++                                          lum::SquareStyle() ? 0 : 7, bg);
++                  }
++                  const int text_w = gfx::GetStringWidth(label, PanelFont(13));
++                  const int x0 = grid ? 12 : (bounds.width() - 15 - 8 - text_w) / 2;
++                  const SkColor ink = PanelInk();
++                  PaintSegIcon(canvas,
++                               gfx::PointF(x0, (bounds.height() - 15) / 2.0f),
++                               value, ink);
++                  canvas->DrawStringRect(
++                      label, PanelFont(13), ink,
++                      gfx::Rect(x0 + 15 + 8, 0, text_w + 2, bounds.height()));
++                },
++                value, label, on, grid),
++            base::BindRepeating(&LumSettingsPanel::Choose,
++                                base::Unretained(this), pref, value)));
++        item->SetBounds(kPad + 4 + c * (bw + 4), y + 4 + r * 36, bw, 32);
++      }
++      y += 4 + rows * 36;
++    };
++    seg(LumText(u"STYL", u"STYLE"),
++        {{"round", u"Round"}, {"square", u"Square"}}, "lum.style",
++        lum::SquareStyle() ? "square" : "round", false);
++    seg(LumText(u"PRZYCISKI OKNA", u"WINDOW BUTTONS"),
++        {{"color", u"Colored"}, {"plain", u"Plain"}}, "lum.window_buttons",
++        lum::PlainWindowButtons() ? "plain" : "color", false);
++    std::string bar = "hidden";
++    switch (lum::GetBarMode()) {
++      case lum::BarMode::kClear:
++        bar = "clear";
++        break;
++      case lum::BarMode::kAlways:
++        bar = "always";
++        break;
++      case lum::BarMode::kFull:
++        bar = "full";
++        break;
++      default:
++        break;
++    }
++    seg(LumText(u"PASEK", u"BAR"),
++        {{"hidden", u"Hidden"},
++         {"clear", u"Clear"},
++         {"always", u"Always"},
++         {"full", u"Full"}},
++        "lum.bar", bar, true);
++    height_ = y + kPad;
++    PreferredSizeChanged();
++    SchedulePaint();
++  }
++
++  gfx::Size CalculatePreferredSize(
++      const views::SizeBounds& available_size) const override {
++    return gfx::Size(kWidth, height_);
++  }
++
++  void OnPaint(gfx::Canvas* canvas) override {
++    canvas->DrawColor(PanelBg());
++    const SkColor ink = SkColorSetA(PanelInk(), 0x99);  // opacity .6
++    for (const auto& [text, y] : titles_) {
++      canvas->DrawStringRect(text, PanelFont(11), ink,
++                             gfx::Rect(kPad + 4, y, kInner - 8, 11));
++    }
++    cc::PaintFlags bg;
++    bg.setAntiAlias(true);
++    bg.setColor(SegBg());
++    for (const auto& s : segs_) {
++      canvas->DrawRoundRect(gfx::RectF(s.rect), lum::SquareStyle() ? 0 : 10,
++                            bg);
++    }
++  }
++
++ private:
++  static constexpr int kWidth = 300;
++  static constexpr int kPad = 14;
++  static constexpr int kInner = kWidth - 2 * kPad;
++
++  struct Seg {
++    gfx::Rect rect;
++  };
++
++  SkColor CustomColor() const {
++    const std::string theme = CurrentTheme();
++    return theme.starts_with("#") ? lum::ThemeColor()
++                                  : SkColorSetRGB(0xB9, 0xD7, 0xEA);
++  }
++
++  void PickTheme(const std::string& id) {
++    if (id != "custom") {
++      Choose("lum.theme", id);
++      return;
++    }
++    // A custom color from the system color picker.
++    static COLORREF custom_colors[16] = {};
++    const SkColor current = CustomColor();
++    CHOOSECOLORW cc = {};
++    cc.lStructSize = sizeof(cc);
++    cc.hwndOwner = GetWidget() ? GetWidget()->GetNativeWindow()
++                                     ->GetHost()
++                                     ->GetAcceleratedWidget()
++                               : nullptr;
++    cc.rgbResult = RGB(SkColorGetR(current), SkColorGetG(current),
++                       SkColorGetB(current));
++    cc.lpCustColors = custom_colors;
++    cc.Flags = CC_FULLOPEN | CC_RGBINIT;
++    if (ChooseColorW(&cc)) {
++      Choose("lum.theme",
++             base::StringPrintf("#%02X%02X%02X", GetRValue(cc.rgbResult),
++                                GetGValue(cc.rgbResult),
++                                GetBValue(cc.rgbResult)));
++    }
++  }
++
++  void Choose(const std::string& pref, const std::string& value) {
++    strip_->SetOption(pref, value);
++    Build();
++  }
++
++  const raw_ptr<LumTabStrip> strip_;
++  std::vector<std::pair<std::u16string, int>> titles_;
++  std::vector<Seg> segs_;
++  int height_ = 0;
++};
++
++BEGIN_METADATA(LumSettingsPanel)
++END_METADATA
++
++namespace {
++
+ class LumLineStroke : public views::View {
+   METADATA_HEADER(LumLineStroke, views::View)
+ 
+@@ -1239,6 +1660,7 @@ END_METADATA
+ 
+ LumTabStrip::LumTabStrip(BrowserWindowInterface* browser)
+     : browser_(browser), model_(browser->GetTabStripModel()) {
++  LoadOptions();
+   page_color_ = lum::ThemeColor();
+   page_light_ = lum::ThemeIsLight();
+   SetCanProcessEventsWithinSubtree(false);
+@@ -1479,7 +1901,7 @@ void LumTabStrip::CreateLine() {
+   if (!browser_view) {
+     return;
+   }
+-  if (lum::BarOverPage() && browser_view->top_container()) {
++  if (browser_view->top_container()) {
+     views::View* bar = browser_view->top_container();
+     if (!bar->layer()) {
+       PrepareLayer(bar);
+@@ -1507,8 +1929,7 @@ void LumTabStrip::CreateLine() {
+   }
+   UpdateLine(/*animate=*/false);
+   line()->SetShown(shown_);
+-  ApplyBarVisibility(/*animate=*/false);
+-  RaiseWindowButtons();
++  ApplyOptions();
+   if (lum::GetBarMode() == lum::BarMode::kFull) {
+     SetShown(true);
+   }
+@@ -1800,12 +2221,12 @@ void LumTabStrip::UpdateHover() {
+   const int from_top = cursor.y() - bar.y();
+   const bool over_window =
+       cursor.x() >= window.x() && cursor.x() < window.right();
+-  bool near = bar.Contains(cursor);
++  bool in_reach = bar.Contains(cursor);
+   if (lum::GetBarMode() == lum::BarMode::kHidden) {
+-    near = over_window && from_top >= -6 &&
+-           from_top < (shown_ ? 80 : kBarHeight);
++    in_reach = over_window && from_top >= -6 &&
++               from_top < (shown_ ? 80 : kBarHeight);
+   }
+-  SetShown(near || adding_ || lum::GetBarMode() == lum::BarMode::kFull);
++  SetShown(in_reach || adding_ || lum::GetBarMode() == lum::BarMode::kFull);
+ 
+   // The address stays while the cursor is near it or while it is edited.
+   bool keep_address = !shown_;
+@@ -1825,6 +2246,66 @@ void LumTabStrip::UpdateHover() {
+   SetAddressShown(keep_address);
+ }
+ 
++void LumTabStrip::ToggleSettingsPanel(views::View* anchor) {
++  if (views::View* open = panel_widget_view_.view()) {
++    open->GetWidget()->Close();
++    return;
++  }
++  auto delegate = std::make_unique<views::BubbleDialogDelegate>(
++      anchor, views::BubbleBorder::TOP_RIGHT);
++  delegate->SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
++  delegate->set_margins(gfx::Insets());
++  delegate->SetShowTitle(false);
++  delegate->SetShowCloseButton(false);
++  delegate->set_corner_radius(lum::SquareStyle() ? 2 : 12);
++  delegate->SetBackgroundColor(PanelBg());
++  auto* panel = delegate->SetContentsView(std::make_unique<LumSettingsPanel>(this));
++  panel_widget_view_.SetView(panel);
++  views::BubbleDialogDelegate::CreateBubbleDeprecated(
++      std::move(delegate), views::Widget::InitParams::NATIVE_WIDGET_OWNS_WIDGET)
++      ->Show();
++}
++
++void LumTabStrip::LoadOptions() {
++  PrefService* prefs = browser_->GetProfile()->GetPrefs();
++  lum::Options& options = lum::GetOptions();
++  options.theme = prefs->GetString("lum.theme");
++  options.style = prefs->GetString("lum.style");
++  options.window_buttons = prefs->GetString("lum.window_buttons");
++  options.bar = prefs->GetString("lum.bar");
++}
++
++void LumTabStrip::SetOption(const std::string& pref, const std::string& value) {
++  browser_->GetProfile()->GetPrefs()->SetString(pref, value);
++  LoadOptions();
++  ApplyOptions();
++}
++
++void LumTabStrip::ApplyOptions() {
++  // Colors (theme, style, window buttons) come from Lum's color mixer and the
++  // painting code: recompute the colors and repaint everything.
++  ui::ColorProviderManager::Get().ResetColorProviderCache();
++  ui::NativeTheme::GetInstanceForNativeUi()->NotifyOnNativeThemeUpdated();
++  page_color_ = lum::ThemeColor();
++  page_light_ = lum::ThemeIsLight();
++  // Bar mode: the page under or below the bar, and the bar's visibility.
++  if (BrowserView* browser_view =
++          BrowserView::GetBrowserViewForBrowser(browser_)) {
++    browser_view->InvalidateLayout();
++  }
++  ApplyBarVisibility(/*animate=*/false);
++  RaiseWindowButtons();
++  if (LumTabFill* fill_view = fill()) {
++    fill_view->SetShown(shown_);
++  }
++  UpdateHover();
++  if (lum::GetBarMode() == lum::BarMode::kFull) {
++    SetShown(true);
++  }
++  OnActiveContentsChanged();
++  SampleSoon(base::Milliseconds(160));
++}
++
+ void LumTabStrip::RaiseWindowButtons() {
+   views::Widget* widget = GetWidget();
+   if (!lum::BarOverPage() || !widget || !widget->non_client_view() ||
+@@ -1846,8 +2327,27 @@ void LumTabStrip::RaiseWindowButtons() {
+ 
+ void LumTabStrip::ApplyBarVisibility(bool animate) {
+   RaiseWindowButtons();
+-  if (lum::GetBarMode() != lum::BarMode::kHidden || !parent() ||
+-      !parent()->parent()) {
++  if (!parent() || !parent()->parent()) {
++    return;
++  }
++  if (lum::GetBarMode() != lum::BarMode::kHidden) {
++    views::View* bar = parent()->parent();
++    if (bar->layer()) {
++      bar->layer()->SetOpacity(1.0f);
++    }
++    bar->SetCanProcessEventsWithinSubtree(true);
++    if (views::Widget* widget = GetWidget(); widget && widget->non_client_view()) {
++      for (views::View* child :
++           widget->non_client_view()->frame_view()->children()) {
++        if (std::string_view(child->GetClassName()) ==
++            "BrowserCaptionButtonContainer") {
++          child->SetVisible(true);
++        }
++      }
++    }
++    if (LumOpenTabLine* line_view = line()) {
++      line_view->SetBarVisible(true);
++    }
+     return;
+   }
+   // The top container (the bar) and the window buttons.
+--- a/chrome/browser/ui/views/toolbar/lum_tab_strip.h
++++ b/chrome/browser/ui/views/toolbar/lum_tab_strip.h
+@@ -95,6 +95,11 @@ class LumTabStrip : public views::View,
+   void SubmitNewTabField(const std::u16string& text);
+   bool adding() const { return adding_; }
+ 
++  // Lum's settings panel (as in Lum Preview): theme, style, window buttons,
++  // bar mode. Saved in the profile and applied right away.
++  void ToggleSettingsPanel(views::View* anchor);
++  void SetOption(const std::string& pref, const std::string& value);
++
+   void ActivateTab(int index);
+   void CloseTab(int index);
+   void NewTab();
+@@ -137,6 +142,9 @@ class LumTabStrip : public views::View,
+   void ApplyBarVisibility(bool animate);
+   // The window buttons stay above the page when the page lies under the bar.
+   void RaiseWindowButtons();
++  void LoadOptions();
++  void ApplyOptions();
++  views::ViewTracker panel_widget_view_;
+   views::ViewTracker settings_tracker_;
+   void SetAddressShown(bool shown);
+ 
