@@ -55,9 +55,9 @@ The order puts what defines Lum's look first.
 9. [ ] **Other bar modes**: Clear (docking at the top, dark shade when scrolled, hysteresis ≤ 40 px), Always visible, Full.
 10. [ ] **Themes, Style (Round / Square, r=0), Window buttons Colored / Plain**. The settings page design is not ready
         (olehnykorovych designs it). Until then keep these as prefs (or `chrome://flags` entries) with no settings UI.
-11. [ ] **Small things**: thin scrollbar, the "Couldn't open the page" screen in the theme color, "new window" links open a tab
+11. [x] **Small things**: thin scrollbar, the "Couldn't open the page" screen in the theme color, "new window" links open a tab
         only after a user click, shortcuts from the spec.
-12. [ ] **Downloads** straight to the Downloads folder, no dialog, no download bubble or bar, " (1)" for existing names.
+12. [x] **Downloads** straight to the Downloads folder, no dialog, no download bubble or bar, " (1)" for existing names.
 
 ## Waiting for a decision (do not build yet)
 
