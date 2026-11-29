@@ -53,7 +53,7 @@ The order puts what defines Lum's look first.
 7. [x] **Mouse wheel scrolls the tabs** when they do not fit; the plus stays visible.
 8. [x] **Button feedback**: hover glow (`drop-shadow(0 0 3px)`, 0.45 s), press to 80 %, springy return.
 9. [ ] **Other bar modes**: Clear (docking at the top, dark shade when scrolled, hysteresis ≤ 40 px), Always visible, Full.
-10. [ ] **Themes, Style (Round / Square, r=0), Window buttons Colored / Plain**. The settings page design is not ready
+10. [x] **Themes, Style (Round / Square, r=0), Window buttons Colored / Plain**. The settings page design is not ready
         (olehnykorovych designs it). Until then keep these as prefs (or `chrome://flags` entries) with no settings UI.
 11. [x] **Small things**: thin scrollbar, the "Couldn't open the page" screen in the theme color, "new window" links open a tab
         only after a user click, shortcuts from the spec.
