@@ -43,7 +43,7 @@ The order puts what defines Lum's look first.
        exact color of the 2 px pixel row right under the tab. Sample only after load + paint, keep the old color while
        loading. Tab text light/dark by that color. Reference: `underShape()`, `setShapes()`, `updateTone()`, the `sample`
        handler in `main.js`.
-3. [ ] **Hidden mode (the default)**: page in the full window, bar invisible and click-through; appears when the cursor
+3. [x] **Hidden mode (the default)**: page in the full window, bar invisible and click-through; appears when the cursor
        enters the top 38 px, stays within 80 px of the top. While shown, the page under it ignores clicks.
 4. [x] **Plus as an input field** (and Ctrl+T): no tab until Enter, Esc closes it; Ctrl+L behavior; the link/search detection rules.
 5. [x] **Tab context menu**: *Copy link* (with the "Link copied" message), *Show QR code*, *Close tab*. The QR dialog
@@ -52,7 +52,8 @@ The order puts what defines Lum's look first.
        with no line under it, settles in 0.18 s. No tearing out into a new window.
 7. [x] **Mouse wheel scrolls the tabs** when they do not fit; the plus stays visible.
 8. [x] **Button feedback**: hover glow (`drop-shadow(0 0 3px)`, 0.45 s), press to 80 %, springy return.
-9. [ ] **Other bar modes**: Clear (docking at the top, dark shade when scrolled, hysteresis ≤ 40 px), Always visible, Full.
+9. [x] **Other bar modes**: Clear (docking at the top, dark shade when scrolled, hysteresis ≤ 40 px), Always visible, Full.
+       **Open:** Clear mode docking at the top (needs the page scroll position) and the full 84 px shade.
 10. [x] **Themes, Style (Round / Square, r=0), Window buttons Colored / Plain**. The settings page design is not ready
         (olehnykorovych designs it). Until then keep these as prefs (or `chrome://flags` entries) with no settings UI.
 11. [x] **Small things**: thin scrollbar, the "Couldn't open the page" screen in the theme color, "new window" links open a tab
