@@ -1,0 +1,181 @@
+Lum: the tab menu (right click on a tab; checklist item 5).
+
+- Copy link: copies the tab's full URL and shows Chromium's "Link copied" message under the
+  bar; disabled on the start page.
+- Show QR code: Chromium's QR code generator for the tab's link (to open it on a phone);
+  only for http(s) pages.
+- Close tab.
+Labels in Polish for the Polish UI, English otherwise.
+
+Differs from the mockup (to agree with the designer): the menu and the QR dialog use
+Chromium's own look for now (Chromium's menu and QR bubble), not the mockup's small panel
+and centered dialog.
+
+--- a/chrome/browser/ui/views/toolbar/lum_tab_strip.cc
++++ b/chrome/browser/ui/views/toolbar/lum_tab_strip.cc
+@@ -16,7 +16,9 @@
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/time/time.h"
+ #include "chrome/app/chrome_command_ids.h"
++#include "chrome/browser/browser_process.h"
+ #include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/qrcode_generator/qrcode_generator_bubble_controller.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/tab_ui_helper.h"
+ #include "chrome/browser/ui/tabs/tab_enums.h"
+@@ -44,7 +46,9 @@
+ #include "ui/gfx/animation/animation_delegate.h"
+ #include "ui/gfx/animation/linear_animation.h"
+ #include "ui/gfx/text_utils.h"
++#include "ui/menus/simple_menu_model.h"
+ #include "ui/views/animation/animation_builder.h"
++#include "ui/views/controls/menu/menu_runner.h"
+ #include "ui/views/event_monitor.h"
+ #include "ui/views/widget/widget.h"
+ 
+@@ -78,6 +82,13 @@ constexpr base::TimeDelta kStagger = base::Milliseconds(45);
+ constexpr base::TimeDelta kAddressOut = base::Milliseconds(200);
+ constexpr base::TimeDelta kAddressIn = base::Milliseconds(700);
+ 
++// Polish for the Polish UI, English otherwise (like the start page).
++std::u16string LumText(const char16_t* pl, const char16_t* en) {
++  return g_browser_process->GetApplicationLocale().starts_with("pl") ? pl : en;
++}
++
++enum LumTabMenuCommand { kCopyLink = 1, kShowQrCode, kCloseTab };
++
+ const gfx::FontList& TabFont() {
+   static const base::NoDestructor<gfx::FontList> font(
+       std::vector<std::string>{"Segoe UI Variable", "Segoe UI"},
+@@ -115,10 +126,36 @@ void AnimateIn(views::View* view, bool shown, int index, bool animate) {
+ 
+ // One tab: favicon + title, no background or border; the close cross shows on
+ // hover. Left click opens it, middle click or the cross closes it.
+-class LumTab : public views::View {
++class LumTab : public views::View, public ui::SimpleMenuModel::Delegate {
+   METADATA_HEADER(LumTab, views::View)
+ 
+  public:
++  // ui::SimpleMenuModel::Delegate:
++  bool IsCommandIdEnabled(int command_id) const override {
++    switch (command_id) {
++      case kCopyLink:
++        return strip_->CanCopyLink(index_);
++      case kShowQrCode:
++        return strip_->CanShowQrCode(index_);
++      default:
++        return true;
++    }
++  }
++
++  void ExecuteCommand(int command_id, int event_flags) override {
++    switch (command_id) {
++      case kCopyLink:
++        strip_->CopyLink(index_);
++        break;
++      case kShowQrCode:
++        strip_->ShowQrCode(index_);
++        break;
++      case kCloseTab:
++        strip_->CloseTab(index_);
++        break;
++    }
++  }
++
+   explicit LumTab(LumTabStrip* strip) : strip_(strip) { PrepareLayer(this); }
+ 
+   void SetData(int index,
+@@ -207,6 +244,10 @@ class LumTab : public views::View {
+   }
+ 
+   bool OnMousePressed(const ui::MouseEvent& event) override {
++    if (event.IsOnlyRightMouseButton()) {
++      ShowMenu(event);
++      return true;
++    }
+     if (event.IsOnlyLeftMouseButton() &&
+         !CloseRect().Contains(event.location())) {
+       strip_->ActivateTab(index_);
+@@ -261,6 +302,21 @@ class LumTab : public views::View {
+   }
+ 
+  private:
++  void ShowMenu(const ui::MouseEvent& event) {
++    menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
++    menu_model_->AddItem(kCopyLink, LumText(u"Kopiuj link", u"Copy link"));
++    menu_model_->AddItem(kShowQrCode,
++                         LumText(u"Pokaż kod QR", u"Show QR code"));
++    menu_model_->AddItem(kCloseTab, LumText(u"Zamknij kartę", u"Close tab"));
++    menu_runner_ = std::make_unique<views::MenuRunner>(
++        menu_model_.get(), views::MenuRunner::CONTEXT_MENU);
++    gfx::Point point = event.location();
++    views::View::ConvertPointToScreen(this, &point);
++    menu_runner_->RunMenuAt(GetWidget(), nullptr, gfx::Rect(point, gfx::Size()),
++                            views::MenuAnchorPosition::kTopLeft,
++                            ui::mojom::MenuSourceType::kMouse);
++  }
++
+   gfx::Rect CloseRect() const {
+     if (dense_) {
+       return gfx::Rect((width() - kCloseSize) / 2, (height() - kCloseSize) / 2,
+@@ -278,6 +334,8 @@ class LumTab : public views::View {
+   bool dense_ = false;
+   bool hovered_ = false;
+   bool close_hovered_ = false;
++  std::unique_ptr<ui::SimpleMenuModel> menu_model_;
++  std::unique_ptr<views::MenuRunner> menu_runner_;
+ };
+ 
+ BEGIN_METADATA(LumTab)
+@@ -784,6 +842,36 @@ void LumTabStrip::DragEnd() {
+   tab->SchedulePaint();
+ }
+ 
++bool LumTabStrip::CanCopyLink(int index) {
++  // Disabled on Lum's own pages (the start page).
++  return model_->ContainsIndex(index) &&
++         !model_->GetWebContentsAt(index)->GetVisibleURL().SchemeIs("chrome");
++}
++
++bool LumTabStrip::CanShowQrCode(int index) {
++  // Only for http(s) pages.
++  return model_->ContainsIndex(index) &&
++         model_->GetWebContentsAt(index)->GetVisibleURL().SchemeIsHTTPOrHTTPS();
++}
++
++void LumTabStrip::CopyLink(int index) {
++  if (CanCopyLink(index)) {
++    // Copies the full URL; shows the "Link copied" message under the bar.
++    chrome::CopyURL(browser_, model_->GetWebContentsAt(index));
++  }
++}
++
++void LumTabStrip::ShowQrCode(int index) {
++  if (!CanShowQrCode(index)) {
++    return;
++  }
++  content::WebContents* contents = model_->GetWebContentsAt(index);
++  if (auto* controller =
++          qrcode_generator::QRCodeGeneratorBubbleController::Get(contents)) {
++    controller->ShowBubble(contents->GetVisibleURL());
++  }
++}
++
+ void LumTabStrip::ActivateTab(int index) {
+   if (model_->ContainsIndex(index)) {
+     model_->ActivateTabAt(index);
+--- a/chrome/browser/ui/views/toolbar/lum_tab_strip.h
++++ b/chrome/browser/ui/views/toolbar/lum_tab_strip.h
+@@ -72,6 +72,12 @@ class LumTabStrip : public views::View,
+   void DragEnd();
+   bool IsDragged(int index) const { return drag_active_ && index == drag_index_; }
+ 
++  // The tab menu (right click): Copy link, Show QR code, Close tab.
++  bool CanCopyLink(int index);
++  bool CanShowQrCode(int index);
++  void CopyLink(int index);
++  void ShowQrCode(int index);
++
+   void ActivateTab(int index);
+   void CloseTab(int index);
+   void NewTab();
