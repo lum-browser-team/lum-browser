@@ -40,6 +40,7 @@ Patches from ungoogled-chromium/Bromite/Debian etc. are OK if the license allows
   a clean build - every Chromium change must be saved as a patch in `lum/patches/`.
 - `docs/ungoogled-chromium-windows.md` - the original upstream documentation (dependencies, rust updates etc.).
 - **Lum's look**: `docs/lum-ui-spec.md` (spec) + `ui-preview/` (Lum Preview, the working mockup, the reference). Read them before any UI change.
+  What is already ported and what comes next: `docs/lum-ui-port-checklist.md` (tick items off in the PR that ports them).
   UI design: olehnykorovych. Authors in `AUTHORS.md` - update it whenever something new has an author.
 
 ## Patches
