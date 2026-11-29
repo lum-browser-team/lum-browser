@@ -7,6 +7,7 @@
 > and compare. The values below come from its code (`style.css`, `renderer.js`, `start.html`). If this document
 > and the mockup differ, the mockup is right; fix this file then.
 > Task: recreate this UI in Chromium with patches in `lum/patches/ui/` (rules in `CLAUDE.md`).
+> Porting progress and order: [`lum-ui-port-checklist.md`](lum-ui-port-checklist.md).
 
 ## General rules
 
