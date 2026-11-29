@@ -1,0 +1,311 @@
+Lum: button feedback (docs/lum-ui-spec.md, "Buttons - feedback"; checklist item 8).
+
+- No borders or backgrounds. Idle icons at 80 %; on hover the icon brightens to 100 % and
+  glows slightly (its own shape blurred, drop-shadow(0 0 3px) in its color), fading in and
+  out over 0.45 s: back, forward, reload, the plus and the window buttons.
+- A click presses the button down to 80 % in 0.08 s with a springy return over 0.5 s
+  (back, forward, reload, plus; the window buttons draw their symbol at 82 % while
+  pressed); a tab presses to 96 %.
+
+--- a/chrome/browser/ui/color/chrome_color_mixers.cc
++++ b/chrome/browser/ui/color/chrome_color_mixers.cc
+@@ -98,6 +98,9 @@ static void AddLumColorMixer(ui::ColorProvider* provider) {
+   }
+   mixer[kColorToolbarButtonIconInactive] = ui::ColorTransform(SkColorSetA(text, 0x4D));
+   mixer[kColorToolbarButtonIconDisabled] = ui::ColorTransform(SkColorSetA(text, 0x4D));
++  mixer[kColorToolbarButtonIcon] = ui::ColorTransform(SkColorSetA(text, 0xCC));
++  mixer[kColorToolbarButtonIconDefault] =
++      ui::ColorTransform(SkColorSetA(text, 0xCC));
+   mixer[kColorOmniboxTextDimmed] = ui::ColorTransform(SkColorSetA(text, 0x99));
+   mixer[kColorOmniboxResultsBackground] = ui::ColorTransform(theme);
+   mixer[kColorOmniboxResultsBackgroundHovered] = ui::ColorTransform(theme);
+--- a/chrome/browser/ui/views/frame/windows_caption_button.cc
++++ b/chrome/browser/ui/views/frame/windows_caption_button.cc
+@@ -25,6 +25,7 @@
+ #include "ui/gfx/geometry/rect_conversions.h"
+ #include "ui/gfx/geometry/skia_conversions.h"
+ #include "ui/gfx/scoped_canvas.h"
++#include "cc/paint/paint_filter.h"
+ #include "third_party/skia/include/core/SkPathBuilder.h"
+ 
+ WindowsCaptionButton::WindowsCaptionButton(
+@@ -244,13 +245,27 @@ void WindowsCaptionButton::PaintSymbol(gfx::Canvas* canvas) {
+         path.addCircle(c.x(), c.y(), 5.5f);
+         break;
+     }
++    gfx::ScopedCanvas scoped(canvas);
++    if (GetState() == STATE_PRESSED) {
++      canvas->sk_canvas()->translate(c.x(), c.y());
++      canvas->sk_canvas()->scale(0.82f, 0.82f);
++      canvas->sk_canvas()->translate(-c.x(), -c.y());
++    }
++    const SkPath symbol = path.detach();
+     cc::PaintFlags flags;
+     flags.setAntiAlias(true);
+-    flags.setColor(color);
+     flags.setStyle(cc::PaintFlags::kStroke_Style);
+     flags.setStrokeWidth(1.6f);
+     flags.setStrokeCap(cc::PaintFlags::kRound_Cap);
+-    canvas->DrawPath(path.detach(), flags);
++    if (hover > 0) {
++      cc::PaintFlags glow = flags;
++      glow.setColor(SkColorSetA(color, static_cast<SkAlpha>(0x99 * hover)));
++      glow.setImageFilter(sk_make_sp<cc::BlurPaintFilter>(
++          1.5f, 1.5f, SkTileMode::kDecal, nullptr));
++      canvas->DrawPath(symbol, glow);
++    }
++    flags.setColor(color);
++    canvas->DrawPath(symbol, flags);
+     return;
+   }
+   SkColor symbol_color = GetBaseForegroundColor();
+--- a/chrome/browser/ui/views/toolbar/lum_tab_strip.cc
++++ b/chrome/browser/ui/views/toolbar/lum_tab_strip.cc
+@@ -55,7 +55,10 @@
+ #include "ui/menus/simple_menu_model.h"
+ #include "ui/views/animation/animation_builder.h"
+ #include "ui/views/controls/menu/menu_runner.h"
++#include "cc/paint/paint_filter.h"
++#include "chrome/browser/ui/view_ids.h"
+ #include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/controls/button/label_button.h"
+ #include "ui/views/controls/textfield/textfield.h"
+ #include "ui/views/controls/textfield/textfield_controller.h"
+ #include "third_party/re2/src/re2/re2.h"
+@@ -112,6 +115,29 @@ void PrepareLayer(views::View* view) {
+   view->layer()->SetFillsBoundsOpaquely(false);
+ }
+ 
++// Press feedback (.btn.pressed / .tab.pressed): down to `scale` in 0.08 s,
++// a springy return over 0.5 s.
++void LumPress(views::View* view, bool pressed, float scale) {
++  if (!view->layer()) {
++    PrepareLayer(view);
++  }
++  const gfx::PointF c = gfx::RectF(view->GetLocalBounds()).CenterPoint();
++  gfx::Transform transform;
++  if (pressed) {
++    transform.Translate(c.x(), c.y());
++    transform.Scale(scale, scale);
++    transform.Translate(-c.x(), -c.y());
++  }
++  views::AnimationBuilder()
++      .SetPreemptionStrategy(
++          ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET)
++      .Once()
++      .SetDuration(base::Milliseconds(pressed ? 80 : 500))
++      .SetTransform(view, transform,
++                    pressed ? gfx::Tween::EASE_OUT : gfx::Tween::EASE_OUT_3);
++}
++
++
+ // Slides in 10 px from the left and fades in (or the reverse).
+ void AnimateIn(views::View* view, bool shown, int index, bool animate) {
+   gfx::Transform transform;
+@@ -263,6 +289,7 @@ class LumTab : public views::View, public ui::SimpleMenuModel::Delegate {
+         !CloseRect().Contains(event.location())) {
+       strip_->ActivateTab(index_);
+       strip_->DragPress(index_, x() + event.x());
++      LumPress(this, true, 0.96f);
+     }
+     return true;
+   }
+@@ -279,6 +306,9 @@ class LumTab : public views::View, public ui::SimpleMenuModel::Delegate {
+   void OnMouseReleased(const ui::MouseEvent& event) override {
+     const bool was_dragged = strip_->IsDragged(index_);
+     strip_->DragEnd();
++    if (!was_dragged) {
++      LumPress(this, false, 0.96f);
++    }
+     if (was_dragged || !HitTestPoint(event.location())) {
+       return;
+     }
+@@ -374,15 +404,27 @@ class LumPlus : public views::View {
+     flags.setStyle(cc::PaintFlags::kStroke_Style);
+     flags.setStrokeWidth(1.7f);
+     flags.setStrokeCap(cc::PaintFlags::kRound_Cap);
++    const SkPath plus = path.detach();
++    if (hovered_) {
++      cc::PaintFlags glow = flags;
++      glow.setColor(SkColorSetA(kChrome, 0x99));
++      glow.setImageFilter(sk_make_sp<cc::BlurPaintFilter>(
++          1.5f, 1.5f, SkTileMode::kDecal, nullptr));
++      canvas->DrawPath(plus, glow);
++    }
+     flags.setColor(SkColorSetA(kChrome, hovered_ ? 0xFF : 0xCC));
+-    canvas->DrawPath(path.detach(), flags);
++    canvas->DrawPath(plus, flags);
+   }
+ 
+   bool OnMousePressed(const ui::MouseEvent& event) override {
++    if (event.IsOnlyLeftMouseButton()) {
++      LumPress(this, true, 0.8f);
++    }
+     return event.IsOnlyLeftMouseButton();
+   }
+ 
+   void OnMouseReleased(const ui::MouseEvent& event) override {
++    LumPress(this, false, 0.8f);
+     if (event.IsOnlyLeftMouseButton() && HitTestPoint(event.location())) {
+       strip_->NewTab();
+     }
+@@ -795,6 +837,115 @@ END_METADATA
+ 
+ namespace {
+ 
++// The glow behind a hovered bar button: its icon, blurred
++// (drop-shadow(0 0 3px) in the icon color), faded in/out over 0.45 s.
++class LumButtonGlow : public views::View {
++  METADATA_HEADER(LumButtonGlow, views::View)
++
++ public:
++  LumButtonGlow() {
++    SetCanProcessEventsWithinSubtree(false);
++    PrepareLayer(this);
++    layer()->SetOpacity(0.0f);
++  }
++
++  void SetTarget(views::LabelButton* button) {
++    if (button) {
++      target_ = button;
++      SchedulePaint();
++    }
++    views::AnimationBuilder()
++        .SetPreemptionStrategy(
++            ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET)
++        .Once()
++        .SetDuration(base::Milliseconds(450))
++        .SetOpacity(this, button ? 1.0f : 0.0f, gfx::Tween::EASE_IN_OUT);
++  }
++
++  void OnPaint(gfx::Canvas* canvas) override {
++    if (!target_ || !parent()) {
++      return;
++    }
++    const gfx::ImageSkia image =
++        target_->GetImage(views::Button::STATE_HOVERED);
++    if (image.isNull()) {
++      return;
++    }
++    const gfx::Rect button = target_->bounds();
++    cc::PaintFlags flags;
++    flags.setImageFilter(sk_make_sp<cc::BlurPaintFilter>(
++        1.5f, 1.5f, SkTileMode::kDecal, nullptr));
++    canvas->DrawImageInt(image,
++                         button.x() + (button.width() - image.width()) / 2,
++                         button.y() + (button.height() - image.height()) / 2,
++                         flags);
++  }
++
++ private:
++  raw_ptr<views::LabelButton> target_ = nullptr;
++};
++
++BEGIN_METADATA(LumButtonGlow)
++END_METADATA
++
++}  // namespace
++
++// Lum: button feedback for back / forward / reload (docs/lum-ui-spec.md,
++// "Buttons - feedback"): no borders or backgrounds; on hover the icon
++// brightens and glows slightly; a click presses it down to 80 %.
++class LumButtonFeedback : public ui::EventHandler {
++ public:
++  LumButtonFeedback(views::View* toolbar, LumButtonGlow* glow)
++      : glow_(glow) {
++    for (int id : {VIEW_ID_BACK_BUTTON, VIEW_ID_FORWARD_BUTTON,
++                   VIEW_ID_RELOAD_BUTTON}) {
++      if (views::View* button = toolbar->GetViewByID(id)) {
++        button->AddPreTargetHandler(this);
++        buttons_.push_back(std::make_unique<views::ViewTracker>(button));
++      }
++    }
++  }
++
++  ~LumButtonFeedback() override {
++    for (auto& tracker : buttons_) {
++      if (views::View* button = tracker->view()) {
++        button->RemovePreTargetHandler(this);
++      }
++    }
++  }
++
++  void OnMouseEvent(ui::MouseEvent* event) override {
++    auto* button = static_cast<views::LabelButton*>(
++        static_cast<views::View*>(event->target()));
++    switch (event->type()) {
++      case ui::EventType::kMouseEntered:
++        glow_->SetTarget(button);
++        break;
++      case ui::EventType::kMouseExited:
++        glow_->SetTarget(nullptr);
++        LumPress(button, false, 0.8f);
++        break;
++      case ui::EventType::kMousePressed:
++        if (event->IsOnlyLeftMouseButton()) {
++          LumPress(button, true, 0.8f);
++        }
++        break;
++      case ui::EventType::kMouseReleased:
++      case ui::EventType::kMouseCaptureChanged:
++        LumPress(button, false, 0.8f);
++        break;
++      default:
++        break;
++    }
++  }
++
++ private:
++  const raw_ptr<LumButtonGlow> glow_;
++  std::vector<std::unique_ptr<views::ViewTracker>> buttons_;
++};
++
++namespace {
++
+ class LumLineStroke : public views::View {
+   METADATA_HEADER(LumLineStroke, views::View)
+ 
+@@ -1221,6 +1372,12 @@ void LumTabStrip::CreateLine() {
+     fill_view->SetProperty(views::kViewIgnoredByLayoutKey, true);
+     fill_tracker_.SetView(fill_view);
+   }
++  if (parent()) {
++    auto* glow = parent()->AddChildViewAt(std::make_unique<LumButtonGlow>(), 0);
++    glow->SetProperty(views::kViewIgnoredByLayoutKey, true);
++    glow->SetBoundsRect(parent()->GetLocalBounds());
++    button_feedback_ = std::make_unique<LumButtonFeedback>(parent(), glow);
++  }
+   UpdateLine(/*animate=*/false);
+   line()->SetShown(shown_);
+   OnActiveContentsChanged();
+@@ -1364,6 +1521,11 @@ void LumTabStrip::UpdateLine(bool animate) {
+   if (!line_view || !line_view->parent() || !parent()) {
+     return;
+   }
++  for (views::View* sibling : parent()->children()) {
++    if (views::IsViewClass<LumButtonGlow>(sibling)) {
++      sibling->SetBoundsRect(parent()->GetLocalBounds());
++    }
++  }
+   if (LumTabFill* fill_view = fill()) {
+     fill_view->SetBoundsRect(parent()->GetLocalBounds());
+     fill_view->SchedulePaint();
+--- a/chrome/browser/ui/views/toolbar/lum_tab_strip.h
++++ b/chrome/browser/ui/views/toolbar/lum_tab_strip.h
+@@ -23,6 +23,7 @@
+ #include "ui/views/view_tracker.h"
+ 
+ class BrowserWindowInterface;
++class LumButtonFeedback;
+ class LumOpenTabLine;
+ class LumPageWatcher;
+ class LumTabFill;
+@@ -144,6 +145,8 @@ class LumTabStrip : public views::View,
+   bool drag_active_ = false;
+   bool adding_ = false;
+   views::ViewTracker field_tracker_;
++  // Hover glow + press feedback of back / forward / reload.
++  std::unique_ptr<LumButtonFeedback> button_feedback_;
+   int scroll_ = 0;
+   int overflow_ = 0;
+   int region_width_ = 0;
