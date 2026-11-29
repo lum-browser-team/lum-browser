@@ -1,0 +1,402 @@
+Lum: the plus as an input field, and Ctrl+T (checklist item 4).
+
+- The plus (and Ctrl+T) does not create a tab right away: a "Type something or paste a
+  link..." field appears in its place (280 x 26 px, 8 px after the tabs, 3 px lower, no
+  background or border, 14 px/300 text). The tabs stay visible and the bar stays shown.
+- While typing: a magnifier (a phrase) or an arrow (a link) on the right.
+- Enter opens a new tab; Esc or a click outside closes the field without a tab.
+- Detection (classify() in Lum Preview): http(s):// links, localhost[:port], valid IPv4
+  and domains with a letter TLD open a page; file names (node.js, index.html) and the rest
+  are searched; other schemes (file:, javascript:) do nothing.
+- Ctrl+L keeps Chromium's behavior on Lum's address (selects the whole address; on the new
+  tab the address is empty and the caret sits in the middle of the bar).
+
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -97,6 +97,7 @@
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/browser/ui/user_education/browser_user_education_interface.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/toolbar/lum_tab_strip.h"
+ #include "chrome/browser/ui/views/side_panel/tabs_from_other_devices/tabs_from_other_devices_side_panel_coordinator.h"
+ #include "chrome/browser/ui/web_applications/app_browser_controller.h"
+ #include "chrome/browser/ui/web_applications/web_app_dialog_utils.h"
+@@ -782,6 +783,12 @@ void BrowserCommandController::HandleCommandWithDisposition(
+       CloseWindow(browser_);
+       break;
+     case IDC_NEW_TAB: {
++      // Lum: Ctrl+T opens the "Type something or paste a link" field in Lum's
++      // bar; the tab is created on Enter (docs/lum-ui-spec.md, "Plus").
++      if (LumTabStrip* lum_tabs = LumTabStrip::FromBrowser(browser_)) {
++        lum_tabs->OpenNewTabField();
++        break;
++      }
+       NewTab(browser_, NewTabTypes::kNewTabCommand);
+       break;
+     }
+--- a/chrome/browser/ui/views/toolbar/lum_tab_strip.cc
++++ b/chrome/browser/ui/views/toolbar/lum_tab_strip.cc
+@@ -17,7 +17,13 @@
+ #include "base/time/time.h"
+ #include "chrome/app/chrome_command_ids.h"
+ #include "chrome/browser/browser_process.h"
++#include "base/strings/escape.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
+ #include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/color/chrome_color_id.h"
++#include "chrome/browser/ui/navigator/browser_navigator.h"
++#include "chrome/browser/ui/navigator/browser_navigator_params.h"
+ #include "chrome/browser/ui/qrcode_generator/qrcode_generator_bubble_controller.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/tab_ui_helper.h"
+@@ -49,6 +55,11 @@
+ #include "ui/menus/simple_menu_model.h"
+ #include "ui/views/animation/animation_builder.h"
+ #include "ui/views/controls/menu/menu_runner.h"
++#include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/controls/textfield/textfield.h"
++#include "ui/views/controls/textfield/textfield_controller.h"
++#include "third_party/re2/src/re2/re2.h"
++#include "url/gurl.h"
+ #include "ui/views/event_monitor.h"
+ #include "ui/views/widget/widget.h"
+ 
+@@ -576,6 +587,214 @@ class LumPageWatcher : public content::WebContentsObserver {
+ 
+ namespace {
+ 
++constexpr char kLumSearchUrl[] = "https://www.google.com/search?q=";
++
++// What the "Type something or paste a link" field does with its text:
++// http(s) links, localhost[:port], valid IPv4 and domains with a letter TLD
++// open a page; file names (node.js, index.html) and the rest are searched;
++// other schemes (file:, javascript:) do nothing. classify() in Lum Preview.
++enum class LumInputKind { kNone, kUrl, kSearch };
++
++std::pair<LumInputKind, GURL> LumClassify(const std::u16string& raw) {
++  const std::string v =
++      base::UTF16ToUTF8(base::TrimWhitespace(raw, base::TRIM_ALL));
++  if (v.empty()) {
++    return {LumInputKind::kNone, GURL()};
++  }
++  if (RE2::FullMatch(v, "(?i)https?://\\S+")) {
++    return {LumInputKind::kUrl, GURL(v)};
++  }
++  if (RE2::PartialMatch(v, "(?i)^[a-z][a-z0-9+.-]*:(//|[^\\d])") &&
++      !RE2::PartialMatch(v, "(?i)^localhost:")) {
++    return {LumInputKind::kNone, GURL()};
++  }
++  std::string host, port, rest;
++  if (RE2::FullMatch(v, "([^\\s/?#:]+)(:\\d{1,5})?([/?#]\\S*)?", &host, &port,
++                     &rest)) {
++    std::string a, b, c, d;
++    const bool ip =
++        RE2::FullMatch(host, "(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})",
++                       &a, &b, &c, &d);
++    bool valid_ip = ip;
++    for (const std::string* part : {&a, &b, &c, &d}) {
++      valid_ip = valid_ip && std::stoi(*part) <= 255;
++    }
++    if (base::EqualsCaseInsensitiveASCII(host, "localhost") || valid_ip) {
++      return {LumInputKind::kUrl, GURL("http://" + v)};
++    }
++    const bool file_name = RE2::PartialMatch(
++        host,
++        "(?i)\\.(js|mjs|ts|html?|css|json|md|txt|py|exe|png|jpe?g|gif|svg|pdf|"
++        "zip|docx?|xlsx?)$");
++    if (!ip && RE2::FullMatch(host, "(?i)[^.]+(\\.[^.]+)*\\.[a-z]{2,}") &&
++        !(file_name && rest.empty())) {
++      return {LumInputKind::kUrl, GURL("https://" + v)};
++    }
++  }
++  return {LumInputKind::kSearch,
++          GURL(std::string(kLumSearchUrl) +
++               base::EscapeQueryParamValue(v, /*use_plus=*/false))};
++}
++
++// The magnifier (a phrase) or the arrow (a link) on the right of the field,
++// shown only while typing.
++class LumFieldIcon : public views::View {
++  METADATA_HEADER(LumFieldIcon, views::View)
++
++ public:
++  LumFieldIcon() {
++    SetCanProcessEventsWithinSubtree(false);
++    PrepareLayer(this);
++    layer()->SetOpacity(0.0f);
++  }
++
++  void SetKind(LumInputKind kind) {
++    if (kind != LumInputKind::kNone) {
++      kind_ = kind;
++      SchedulePaint();
++    }
++    views::AnimationBuilder()
++        .SetPreemptionStrategy(
++            ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET)
++        .Once()
++        .SetDuration(base::Milliseconds(300))
++        .SetOpacity(this, kind == LumInputKind::kNone ? 0.0f : 1.0f,
++                    gfx::Tween::EASE_OUT);
++  }
++
++  void OnPaint(gfx::Canvas* canvas) override {
++    // 14 px icon from the 24 px viewBox, stroke 1.6.
++    const float s = 14.0f / 24.0f;
++    const float ox = (width() - 14) / 2.0f, oy = (height() - 14) / 2.0f;
++    const auto P = [&](float x, float y) {
++      return SkPoint::Make(ox + x * s, oy + y * s);
++    };
++    SkPathBuilder path;
++    if (kind_ == LumInputKind::kUrl) {
++      path.moveTo(P(5, 12));
++      path.lineTo(P(19, 12));
++      path.moveTo(P(13, 6));
++      path.lineTo(P(19, 12));
++      path.lineTo(P(13, 18));
++    } else {
++      path.addCircle(ox + 10.5f * s, oy + 10.5f * s, 6.5f * s);
++      path.moveTo(P(15.5f, 15.5f));
++      path.lineTo(P(20, 20));
++    }
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setStyle(cc::PaintFlags::kStroke_Style);
++    flags.setStrokeWidth(1.6f * s * 24 / 14);
++    flags.setStrokeCap(cc::PaintFlags::kRound_Cap);
++    flags.setStrokeJoin(cc::PaintFlags::kRound_Join);
++    flags.setColor(kChrome);
++    canvas->DrawPath(path.detach(), flags);
++  }
++
++ private:
++  LumInputKind kind_ = LumInputKind::kSearch;
++};
++
++BEGIN_METADATA(LumFieldIcon)
++END_METADATA
++
++// The text field: no background or border, thin 14 px text.
++class LumFieldText : public views::Textfield {
++  METADATA_HEADER(LumFieldText, views::Textfield)
++
++ public:
++  explicit LumFieldText(base::RepeatingClosure blurred)
++      : blurred_(std::move(blurred)) {
++    SetBackgroundEnabled(false);
++    SetBorder(nullptr);
++    SetFontList(gfx::FontList(
++        std::vector<std::string>{"Segoe UI Variable", "Segoe UI"},
++        gfx::Font::NORMAL, 14, gfx::Font::Weight::LIGHT));
++    SetTextColorId(kColorOmniboxText);
++    SetPlaceholderTextColorId(kColorOmniboxTextDimmed);
++    SetPlaceholderText(LumText(u"Napisz co\u015b albo wklej link\u2026",
++                               u"Type something or paste a link\u2026"));
++    GetViewAccessibility().SetName(std::u16string(GetPlaceholderText()));
++  }
++
++  void OnBlur() override {
++    views::Textfield::OnBlur();
++    blurred_.Run();
++  }
++
++ private:
++  base::RepeatingClosure blurred_;
++};
++
++BEGIN_METADATA(LumFieldText)
++END_METADATA
++
++}  // namespace
++
++// Lum: the field that replaces the plus (docs/lum-ui-spec.md, "Plus and input
++// fields"): 280 x 26 px, 8 px after the tabs, its text 3 px lower.
++class LumNewTabField : public views::View, public views::TextfieldController {
++  METADATA_HEADER(LumNewTabField, views::View)
++
++ public:
++  explicit LumNewTabField(LumTabStrip* strip) : strip_(strip) {
++    text_ = AddChildView(std::make_unique<LumFieldText>(base::BindRepeating(
++        &LumNewTabField::OnBlurred, base::Unretained(this))));
++    text_->set_controller(this);
++    icon_ = AddChildView(std::make_unique<LumFieldIcon>());
++  }
++
++  void Open() {
++    text_->SetText(std::u16string());
++    icon_->SetKind(LumInputKind::kNone);
++    text_->RequestFocus();
++  }
++
++  void Layout(PassKey) override {
++    constexpr int kIcon = 22;
++    text_->SetBounds(0, 0, std::max(0, width() - kIcon - 6), height());
++    icon_->SetBounds(width() - kIcon, (height() - kIcon) / 2, kIcon, kIcon);
++  }
++
++  // views::TextfieldController:
++  void ContentsChanged(views::Textfield* sender,
++                       const std::u16string& new_contents) override {
++    icon_->SetKind(LumClassify(new_contents).first);
++  }
++
++  bool HandleKeyEvent(views::Textfield* sender,
++                      const ui::KeyEvent& key_event) override {
++    if (key_event.type() != ui::EventType::kKeyPressed) {
++      return false;
++    }
++    if (key_event.key_code() == ui::VKEY_RETURN) {
++      strip_->SubmitNewTabField(std::u16string(sender->GetText()));
++      return true;
++    }
++    if (key_event.key_code() == ui::VKEY_ESCAPE) {
++      strip_->CloseNewTabField();
++      return true;
++    }
++    return false;
++  }
++
++ private:
++  void OnBlurred() {
++    if (strip_->adding()) {
++      strip_->CloseNewTabField();
++    }
++  }
++
++  const raw_ptr<LumTabStrip> strip_;
++  raw_ptr<LumFieldText> text_;
++  raw_ptr<LumFieldIcon> icon_;
++};
++
++BEGIN_METADATA(LumNewTabField)
++END_METADATA
++
++namespace {
++
+ class LumLineStroke : public views::View {
+   METADATA_HEADER(LumLineStroke, views::View)
+ 
+@@ -885,7 +1104,64 @@ void LumTabStrip::CloseTab(int index) {
+ }
+ 
+ void LumTabStrip::NewTab() {
+-  chrome::ExecuteCommand(browser_, IDC_NEW_TAB);
++  OpenNewTabField();
++}
++
++// static
++LumTabStrip* LumTabStrip::FromBrowser(BrowserWindowInterface* browser) {
++  BrowserView* browser_view = BrowserView::GetBrowserViewForBrowser(browser);
++  if (!browser_view || !browser_view->toolbar()) {
++    return nullptr;
++  }
++  for (views::View* child : browser_view->toolbar()->children()) {
++    if (views::IsViewClass<LumTabStrip>(child)) {
++      return static_cast<LumTabStrip*>(child);
++    }
++  }
++  return nullptr;
++}
++
++void LumTabStrip::OpenNewTabField() {
++  if (!field_tracker_.view() && parent()) {
++    auto* field = parent()->AddChildView(std::make_unique<LumNewTabField>(this));
++    field->SetProperty(views::kViewIgnoredByLayoutKey, true);
++    field_tracker_.SetView(field);
++  }
++  auto* field = static_cast<LumNewTabField*>(field_tracker_.view());
++  if (!field) {
++    return;
++  }
++  adding_ = true;
++  field->SetVisible(true);
++  SetShown(true);
++  UpdateTabs();
++  field->Open();
++}
++
++void LumTabStrip::CloseNewTabField() {
++  if (!adding_) {
++    return;
++  }
++  adding_ = false;
++  if (views::View* field = field_tracker_.view()) {
++    field->SetVisible(false);
++  }
++  if (!children().empty()) {
++    AnimateIn(children().back(), shown_, 0, /*animate=*/true);
++  }
++  UpdateTabs();
++  UpdateHover();
++}
++
++void LumTabStrip::SubmitNewTabField(const std::u16string& text) {
++  const auto [kind, url] = LumClassify(text);
++  if (kind == LumInputKind::kNone || !url.is_valid()) {
++    return;
++  }
++  CloseNewTabField();
++  NavigateParams params(browser_, url, ui::PAGE_TRANSITION_TYPED);
++  params.disposition = WindowOpenDisposition::kNewForegroundTab;
++  Navigate(&params);
+ }
+ 
+ bool LumTabStrip::OnMouseWheel(const ui::MouseWheelEvent& event) {
+@@ -1197,8 +1473,19 @@ void LumTabStrip::UpdateTabs() {
+     x += tab_width + kTabGap;
+   }
+   x = kStripMarginLeft + std::min(total, region_width_);
++  if (views::View* field = field_tracker_.view(); field && adding_ && parent()) {
++    // 280 px wide, 8 px after the tabs, 3 px lower (.newfield).
++    const int field_width = std::min(280, std::max(0, max_width_ - x - 8));
++    field->SetBounds(origin_.x() + x + 8, origin_.y() + kTabTop + 3,
++                     field_width, kTabHeight);
++  }
+   x += kPlusMarginLeft;
+   children()[count]->SetBounds(x, 0, kBarHeight, kBarHeight);
++  // The plus makes room for the field while it is open.
++  if (adding_) {
++    children()[count]->layer()->SetOpacity(0.0f);
++  }
++  children()[count]->SetCanProcessEventsWithinSubtree(!adding_);
+   x += kBarHeight;
+   SetBounds(origin_.x(), origin_.y(), std::min(x, max_width_), kBarHeight);
+   UpdateLine(/*animate=*/true);
+@@ -1211,7 +1498,7 @@ void LumTabStrip::UpdateHover() {
+   const gfx::Point cursor =
+       display::Screen::Get()->GetCursorScreenPoint();
+   const gfx::Rect bar = parent()->GetBoundsInScreen();
+-  SetShown(bar.Contains(cursor));
++  SetShown(bar.Contains(cursor) || adding_);
+ 
+   // The address stays while the cursor is near it or while it is edited.
+   bool keep_address = !shown_;
+--- a/chrome/browser/ui/views/toolbar/lum_tab_strip.h
++++ b/chrome/browser/ui/views/toolbar/lum_tab_strip.h
+@@ -78,6 +78,16 @@ class LumTabStrip : public views::View,
+   void CopyLink(int index);
+   void ShowQrCode(int index);
+ 
++  // Lum's strip in `browser`'s bar, if any.
++  static LumTabStrip* FromBrowser(BrowserWindowInterface* browser);
++
++  // The plus (and Ctrl+T): a "Type something or paste a link" field in place
++  // of the plus; Enter opens a new tab, Esc or a click outside closes it.
++  void OpenNewTabField();
++  void CloseNewTabField();
++  void SubmitNewTabField(const std::u16string& text);
++  bool adding() const { return adding_; }
++
+   void ActivateTab(int index);
+   void CloseTab(int index);
+   void NewTab();
+@@ -132,6 +142,8 @@ class LumTabStrip : public views::View,
+   int drag_grab_ = 0;   // Cursor x minus the tab's left when pressed.
+   int drag_x_ = 0;      // The dragged tab's left while dragging.
+   bool drag_active_ = false;
++  bool adding_ = false;
++  views::ViewTracker field_tracker_;
+   int scroll_ = 0;
+   int overflow_ = 0;
+   int region_width_ = 0;

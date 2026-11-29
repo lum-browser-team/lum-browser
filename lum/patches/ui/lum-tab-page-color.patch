@@ -1,0 +1,543 @@
+Lum: colors under the open tab line (docs/lum-ui-spec.md, "Bar colors when shown";
+checklist item 2).
+
+- Everything below the line inside the bar (the strip under it, the curved pockets at the
+  window corners) and the open tab's inside with its outward bottom curves are in the
+  page color; the theme color stays strictly above the line (underShape() in renderer.js).
+- The page color is the most common color (5-bit buckets, averaged) of the 2 px pixel row
+  right under the open tab, 4 px in from its sides (the "sample" handler in main.js).
+  Sampled once the page stopped loading and once more a moment later; while loading the
+  previous color stays; each tab keeps its last color.
+- The open tab's title is dark (#16181B) on a light page color (luminance > 0.55), white
+  otherwise.
+- The tab's inside fades in with the tabs over 0.55 s.
+
+Not yet (later items): sampling again on scroll.
+
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -1519,7 +1519,8 @@ void LumHideNonLumControls(ToolbarView* toolbar,
+     const bool lum_control = child == back || child == forward ||
+                              child == toolbar->reload_button() ||
+                              child == toolbar->location_bar_view() ||
+-                             views::IsViewClass<LumTabStrip>(child);
++                             std::string_view(child->GetClassName())
++                                 .starts_with("Lum");
+     if (!lum_control) {
+       // Zero-sized and fully transparent: some of these paint to their own
+       // layers, which a zero-sized parent does not clip. Not SetVisible(false):
+--- a/chrome/browser/ui/views/toolbar/lum_tab_strip.h
++++ b/chrome/browser/ui/views/toolbar/lum_tab_strip.h
+@@ -5,11 +5,16 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_TOOLBAR_LUM_TAB_STRIP_H_
+ #define CHROME_BROWSER_UI_VIEWS_TOOLBAR_LUM_TAB_STRIP_H_
+ 
++#include <map>
+ #include <memory>
++#include <optional>
+ #include <string>
++#include <utility>
+ 
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
++#include "base/timer/timer.h"
++#include "third_party/skia/include/core/SkColor.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/events/event_observer.h"
+@@ -19,8 +24,14 @@
+ 
+ class BrowserWindowInterface;
+ class LumOpenTabLine;
++class LumPageWatcher;
++class LumTabFill;
+ class TabStripModel;
+ 
++namespace content {
++class WebContents;
++}
++
+ namespace views {
+ class EventMonitor;
+ }
+@@ -46,6 +57,14 @@ class LumTabStrip : public views::View,
+ 
+   bool shown() const { return shown_; }
+ 
++  // The page color under the open tab (docs/lum-ui-spec.md, "Bar colors when
++  // shown") and whether it is light.
++  SkColor page_color() const { return page_color_; }
++  bool page_light() const { return page_light_; }
++  // The open tab's left/right edges in `target`'s coordinates, if visible.
++  std::optional<std::pair<float, float>> ActiveTabEdges(
++      const views::View* target);
++
+   void ActivateTab(int index);
+   void CloseTab(int index);
+   void NewTab();
+@@ -69,6 +88,16 @@ class LumTabStrip : public views::View,
+   void Rebuild();
+   void UpdateTabs();
+   void CreateLine();
++  LumTabFill* fill();
++  // Page color: sampled from the pixels right under the open tab.
++  void OnActiveContentsChanged();
++  void OnActiveContentsStoppedLoading();
++  void SampleSoon(base::TimeDelta delay);
++  void Sample();
++  void OnSampled(base::WeakPtr<content::WebContents> contents,
++                 SkColor color,
++                 bool light);
++  void ApplyPageColor();
+   LumOpenTabLine* line();
+   void UpdateLine(bool animate);
+   void UpdateHover();
+@@ -85,6 +114,15 @@ class LumTabStrip : public views::View,
+   int line_tab_index_ = -1;
+   // The open tab line, owned by the BrowserView (it spans the whole window).
+   views::ViewTracker line_tracker_;
++  // The open tab's inside in the page color, under the tabs.
++  views::ViewTracker fill_tracker_;
++  std::unique_ptr<LumPageWatcher> page_watcher_;
++  raw_ptr<content::WebContents> active_contents_ = nullptr;
++  std::map<const content::WebContents*, std::pair<SkColor, bool>> colors_;
++  SkColor page_color_ = SK_ColorBLACK;
++  bool page_light_ = false;
++  base::OneShotTimer sample_timer_;
++  base::OneShotTimer sample_again_timer_;
+   base::WeakPtrFactory<LumTabStrip> weak_factory_{this};
+ };
+ 
+--- a/chrome/browser/ui/views/toolbar/lum_tab_strip.cc
++++ b/chrome/browser/ui/views/toolbar/lum_tab_strip.cc
+@@ -26,6 +26,10 @@
+ #include "chrome/browser/ui/views/omnibox/omnibox_view_views.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
+ #include "components/tabs/public/tab_interface.h"
++#include "components/viz/common/frame_sinks/copy_output_result.h"
++#include "content/public/browser/render_widget_host_view.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_observer.h"
+ #include "third_party/skia/include/core/SkPathBuilder.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/base/models/image_model.h"
+@@ -67,6 +71,7 @@ constexpr SkColor kChrome = SK_ColorWHITE;
+ constexpr SkColor kDim = SkColorSetARGB(0xAD, 0xFF, 0xFF, 0xFF);    // 68 %
+ constexpr SkColor kHoverFill = SkColorSetARGB(0x1F, 0xFF, 0xFF, 0xFF);  // 12 %
+ constexpr SkColor kTrack = SkColorSetARGB(0x66, 0xFF, 0xFF, 0xFF);      // 40 %
++constexpr SkColor kInkOnLight = SkColorSetRGB(0x16, 0x18, 0x1B);  // --tab-ink
+ 
+ constexpr base::TimeDelta kAppear = base::Milliseconds(800);
+ constexpr base::TimeDelta kStagger = base::Milliseconds(45);
+@@ -131,7 +136,9 @@ class LumTab : public views::View {
+ 
+   // views::View:
+   void OnPaint(gfx::Canvas* canvas) override {
+-    const SkColor color = (active_ || hovered_) ? kChrome : kDim;
++    const SkColor color = active_ ? (strip_->page_light() ? kInkOnLight
++                                                          : kChrome)
++                                  : (hovered_ ? kChrome : kDim);
+     const bool close_visible = hovered_;
+     const gfx::Rect close = CloseRect();
+ 
+@@ -303,6 +310,178 @@ END_METADATA
+ 
+ namespace {
+ 
++// The region under the open tab line inside the bar: below the baseline, the
++// curved pockets at the window corners and the slivers at the window edges
++// (underShape() in renderer.js without the tab).
++SkPath UnderLineShape(float width, float d) {
++  const int width_px = std::max(1, static_cast<int>(std::lround(1.2f * d)));
++  const float o = width_px % 2 ? 0.5f : 0.0f;
++  const auto snap = [d, o](float v) { return (std::round(v * d - o) + o) / d; };
++  constexpr float r = 8.0f;
++  const float b = snap(37.0f);
++  const float xl = snap(0.6f);
++  const float xr = snap(width - 0.6f);
++  SkPathBuilder path;
++  path.moveTo(xl, 0);
++  path.lineTo(xl, b - r);
++  path.quadTo(xl, b, xl + r, b);
++  path.lineTo(xr - r, b);
++  path.quadTo(xr, b, xr, b - r);
++  path.lineTo(xr, 0);
++  path.lineTo(width, 0);
++  path.lineTo(width, kBarHeight);
++  path.lineTo(0, kBarHeight);
++  path.close();
++  return path.detach();
++}
++
++// The inside of the open tab up to the line, with the outward curves at its
++// bottom corners (tabBump() in renderer.js, closed along the bar bottom).
++SkPath TabInsideShape(float left, float right, float d) {
++  const int width_px = std::max(1, static_cast<int>(std::lround(1.2f * d)));
++  const float o = width_px % 2 ? 0.5f : 0.0f;
++  const auto snap = [d, o](float v) { return (std::round(v * d - o) + o) / d; };
++  constexpr float r = 8.0f;
++  const float b = snap(37.0f);
++  const float t = snap(6.0f);
++  left = snap(left);
++  right = snap(right);
++  SkPathBuilder path;
++  path.moveTo(left - r, kBarHeight);
++  path.lineTo(left - r, b);
++  path.quadTo(left, b, left, b - r);
++  path.lineTo(left, t + r);
++  path.quadTo(left, t, left + r, t);
++  path.lineTo(right - r, t);
++  path.quadTo(right, t, right, t + r);
++  path.lineTo(right, b - r);
++  path.quadTo(right, b, right + r, b);
++  path.lineTo(right + r, kBarHeight);
++  path.close();
++  return path.detach();
++}
++
++// Most common exact color of the sampled pixel row (5 bits per channel
++// buckets, averaged), as in the "sample" handler in main.js.
++std::pair<SkColor, bool> MostCommonColor(const SkBitmap& bitmap) {
++  struct Bucket {
++    int n = 0;
++    int r = 0;
++    int g = 0;
++    int b = 0;
++  };
++  std::map<int, Bucket> buckets;
++  for (int y = 0; y < bitmap.height(); ++y) {
++    for (int x = 0; x < bitmap.width(); ++x) {
++      const SkColor c = bitmap.getColor(x, y);
++      const int r = SkColorGetR(c), g = SkColorGetG(c), b = SkColorGetB(c);
++      Bucket& e = buckets[((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)];
++      ++e.n;
++      e.r += r;
++      e.g += g;
++      e.b += b;
++    }
++  }
++  const Bucket* best = nullptr;
++  for (const auto& [key, bucket] : buckets) {
++    if (!best || bucket.n > best->n) {
++      best = &bucket;
++    }
++  }
++  if (!best) {
++    return {SK_ColorBLACK, false};
++  }
++  const int r = std::lround(1.0 * best->r / best->n);
++  const int g = std::lround(1.0 * best->g / best->n);
++  const int b = std::lround(1.0 * best->b / best->n);
++  const double lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
++  return {SkColorSetRGB(r, g, b), lum > 0.55};
++}
++
++}  // namespace
++
++namespace {
++
++// Everything below the open tab line inside the bar, in the page color.
++class LumUnderLine : public views::View {
++  METADATA_HEADER(LumUnderLine, views::View)
++
++ public:
++  explicit LumUnderLine(const SkColor* color) : color_(color) {
++    SetCanProcessEventsWithinSubtree(false);
++  }
++
++  void OnPaint(gfx::Canvas* canvas) override {
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(*color_);
++    canvas->DrawPath(UnderLineShape(width(), canvas->image_scale()), flags);
++  }
++
++ private:
++  const raw_ptr<const SkColor> color_;
++};
++
++BEGIN_METADATA(LumUnderLine)
++END_METADATA
++
++}  // namespace
++
++// Lum: the inside of the open tab in the page color, under the tabs in Lum's
++// bar (the line itself is drawn by LumOpenTabLine above everything).
++class LumTabFill : public views::View {
++  METADATA_HEADER(LumTabFill, views::View)
++
++ public:
++  explicit LumTabFill(LumTabStrip* strip) : strip_(strip) {
++    SetCanProcessEventsWithinSubtree(false);
++    PrepareLayer(this);
++    layer()->SetOpacity(0.0f);
++  }
++
++  void SetShown(bool shown) {
++    views::AnimationBuilder()
++        .SetPreemptionStrategy(
++            ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET)
++        .Once()
++        .SetDuration(base::Milliseconds(550))
++        .SetOpacity(this, shown ? 1.0f : 0.0f, gfx::Tween::EASE_IN_OUT);
++  }
++
++  void OnPaint(gfx::Canvas* canvas) override {
++    const std::optional<std::pair<float, float>> tab =
++        strip_->ActiveTabEdges(this);
++    if (!tab) {
++      return;
++    }
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(strip_->page_color());
++    canvas->DrawPath(
++        TabInsideShape(tab->first, tab->second, canvas->image_scale()), flags);
++  }
++
++ private:
++  const raw_ptr<LumTabStrip> strip_;
++};
++
++BEGIN_METADATA(LumTabFill)
++END_METADATA
++
++// Lum: tells the tab strip when the open tab's page finished loading.
++class LumPageWatcher : public content::WebContentsObserver {
++ public:
++  LumPageWatcher(content::WebContents* contents, base::RepeatingClosure stopped)
++      : content::WebContentsObserver(contents), stopped_(std::move(stopped)) {}
++
++  void DidStopLoading() override { stopped_.Run(); }
++
++ private:
++  base::RepeatingClosure stopped_;
++};
++
++namespace {
++
+ class LumLineStroke : public views::View {
+   METADATA_HEADER(LumLineStroke, views::View)
+ 
+@@ -385,6 +564,7 @@ class LumOpenTabLine : public views::View, public gfx::AnimationDelegate {
+ 
+   LumOpenTabLine() {
+     SetCanProcessEventsWithinSubtree(false);
++    under_ = AddChildView(std::make_unique<LumUnderLine>(&page_color_));
+     main_ = AddChildView(std::make_unique<LumLineStroke>(&current_, false));
+     edges_ = AddChildView(std::make_unique<LumLineStroke>(&current_, true));
+     main_->layer()->SetClipRect(gfx::Rect(0, 0, 0, kBarHeight));
+@@ -430,8 +610,16 @@ class LumOpenTabLine : public views::View, public gfx::AnimationDelegate {
+ 
+   std::optional<Edges> current() const { return current_; }
+ 
++  void SetPageColor(SkColor color) {
++    if (color != page_color_) {
++      page_color_ = color;
++      under_->SchedulePaint();
++    }
++  }
++
+   // views::View:
+   void Layout(PassKey) override {
++    under_->SetBoundsRect(GetLocalBounds());
+     main_->SetBoundsRect(GetLocalBounds());
+     edges_->SetBoundsRect(GetLocalBounds());
+   }
+@@ -456,6 +644,8 @@ class LumOpenTabLine : public views::View, public gfx::AnimationDelegate {
+     edges_->SchedulePaint();
+   }
+ 
++  raw_ptr<views::View> under_;
++  SkColor page_color_ = SK_ColorBLACK;
+   raw_ptr<views::View> main_;
+   raw_ptr<views::View> edges_;
+   gfx::LinearAnimation slide_{base::Milliseconds(420),
+@@ -528,8 +718,145 @@ void LumTabStrip::CreateLine() {
+   }
+   line_tracker_.SetView(
+       browser_view->AddChildView(std::make_unique<LumOpenTabLine>()));
++  if (parent()) {
++    auto* fill_view = parent()->AddChildViewAt(
++        std::make_unique<LumTabFill>(this),
++        parent()->GetIndexOf(this).value());
++    fill_view->SetProperty(views::kViewIgnoredByLayoutKey, true);
++    fill_tracker_.SetView(fill_view);
++  }
+   UpdateLine(/*animate=*/false);
+   line()->SetShown(shown_);
++  OnActiveContentsChanged();
++}
++
++LumTabFill* LumTabStrip::fill() {
++  return static_cast<LumTabFill*>(fill_tracker_.view());
++}
++
++std::optional<std::pair<float, float>> LumTabStrip::ActiveTabEdges(
++    const views::View* target) {
++  const int active = model_->active_index();
++  if (active < 0 || static_cast<size_t>(active) >= children().size() - 1) {
++    return std::nullopt;
++  }
++  const gfx::Point strip_origin =
++      views::View::ConvertPointToTarget(this, target, gfx::Point());
++  const views::View* tab = children()[active];
++  const float min_left = strip_origin.x();
++  const float max_right = strip_origin.x() + width();
++  const float left = strip_origin.x() + tab->x();
++  const float right = left + tab->width();
++  if (right <= min_left + 12 || left >= max_right - 12) {
++    return std::nullopt;
++  }
++  return std::make_pair(std::max(min_left, left), std::min(max_right, right));
++}
++
++void LumTabStrip::OnActiveContentsChanged() {
++  content::WebContents* contents = model_->GetActiveWebContents();
++  if (contents == active_contents_ && page_watcher_) {
++    return;
++  }
++  active_contents_ = contents;
++  page_watcher_.reset();
++  sample_timer_.Stop();
++  sample_again_timer_.Stop();
++  if (!contents) {
++    return;
++  }
++  page_watcher_ = std::make_unique<LumPageWatcher>(
++      contents,
++      base::BindRepeating(&LumTabStrip::OnActiveContentsStoppedLoading,
++                          weak_factory_.GetWeakPtr()));
++  // The color the tab had last time, until it is sampled again.
++  auto it = colors_.find(contents);
++  if (it != colors_.end()) {
++    page_color_ = it->second.first;
++    page_light_ = it->second.second;
++    ApplyPageColor();
++  }
++  SampleSoon(base::Milliseconds(160));
++}
++
++void LumTabStrip::OnActiveContentsStoppedLoading() {
++  // Once the page is really ready, and once more a moment later, because some
++  // pages pull in content after loading (sampleWhenReady() in renderer.js).
++  SampleSoon(base::Milliseconds(300));
++  sample_again_timer_.Start(FROM_HERE, base::Milliseconds(1500),
++                            base::BindOnce(&LumTabStrip::Sample,
++                                           weak_factory_.GetWeakPtr()));
++}
++
++void LumTabStrip::SampleSoon(base::TimeDelta delay) {
++  sample_timer_.Start(
++      FROM_HERE, delay,
++      base::BindOnce(&LumTabStrip::Sample, weak_factory_.GetWeakPtr()));
++}
++
++void LumTabStrip::Sample() {
++  // While loading the page may be blank or half drawn: the old color stays.
++  content::WebContents* contents = active_contents_;
++  if (!contents || contents->IsLoading() || !GetWidget()) {
++    return;
++  }
++  content::RenderWidgetHostView* view = contents->GetRenderWidgetHostView();
++  if (!view) {
++    return;
++  }
++  // The 2 px row right under the open tab (4 px in from its sides), in the
++  // page's coordinates; the whole width when no tab is visible.
++  const gfx::Rect page = view->GetViewBounds();
++  int x0 = 0;
++  int x1 = page.width();
++  const int active = model_->active_index();
++  if (active >= 0 && static_cast<size_t>(active) < children().size() - 1) {
++    const int tab_left =
++        GetBoundsInScreen().x() + children()[active]->x() - page.x();
++    x0 = std::clamp(tab_left + 4, 0, std::max(0, page.width() - 1));
++    x1 = std::clamp(tab_left + children()[active]->width() - 4, x0 + 1,
++                    std::max(x0 + 1, page.width()));
++  }
++  view->CopyFromSurface(
++      gfx::Rect(x0, 0, x1 - x0, 2), gfx::Size(), base::Seconds(1),
++      base::BindOnce(
++          [](base::WeakPtr<LumTabStrip> strip,
++             base::WeakPtr<content::WebContents> contents,
++             const content::CopyFromSurfaceResult& result) {
++            if (!strip || !result.has_value() ||
++                result.value().bitmap.drawsNothing()) {
++              return;
++            }
++            const auto [color, light] = MostCommonColor(result.value().bitmap);
++            strip->OnSampled(contents, color, light);
++          },
++          weak_factory_.GetWeakPtr(), contents->GetWeakPtr()));
++}
++
++void LumTabStrip::OnSampled(base::WeakPtr<content::WebContents> contents,
++                            SkColor color,
++                            bool light) {
++  if (!contents) {
++    return;
++  }
++  colors_[contents.get()] = {color, light};
++  if (contents.get() == active_contents_) {
++    page_color_ = color;
++    page_light_ = light;
++    ApplyPageColor();
++  }
++}
++
++void LumTabStrip::ApplyPageColor() {
++  if (LumOpenTabLine* line_view = line()) {
++    line_view->SetPageColor(page_color_);
++  }
++  if (LumTabFill* fill_view = fill()) {
++    fill_view->SchedulePaint();
++  }
++  for (size_t i = 0; i + 1 < children().size(); ++i) {
++    children()[i]->SchedulePaint();
++  }
+ }
+ 
+ LumOpenTabLine* LumTabStrip::line() {
+@@ -541,6 +868,11 @@ void LumTabStrip::UpdateLine(bool animate) {
+   if (!line_view || !line_view->parent() || !parent()) {
+     return;
+   }
++  if (LumTabFill* fill_view = fill()) {
++    fill_view->SetBoundsRect(parent()->GetLocalBounds());
++    fill_view->SchedulePaint();
++  }
++
+   // Over the whole window width, level with the bar.
+   const gfx::Point bar_origin = views::View::ConvertPointToTarget(
+       parent(), line_view->parent(), gfx::Point());
+@@ -579,6 +911,19 @@ void LumTabStrip::OnTabStripModelChanged(
+   } else {
+     UpdateTabs();
+   }
++  if (change.type() == TabStripModelChange::kRemoved) {
++    // Forget the colors of closed tabs.
++    for (auto it = colors_.begin(); it != colors_.end();) {
++      bool open = false;
++      for (int i = 0; i < model_->count(); ++i) {
++        open |= model_->GetWebContentsAt(i) == it->first;
++      }
++      it = open ? std::next(it) : colors_.erase(it);
++    }
++  }
++  if (selection.active_tab_changed()) {
++    OnActiveContentsChanged();
++  }
+ }
+ 
+ void LumTabStrip::OnTabChangedAt(tabs::TabInterface* tab,
+@@ -674,6 +1019,9 @@ void LumTabStrip::SetShown(bool shown) {
+     }
+     line_view->SetShown(shown_);
+   }
++  if (LumTabFill* fill_view = fill()) {
++    fill_view->SetShown(shown_);
++  }
+ }
+ 
+ void LumTabStrip::SetAddressShown(bool shown) {

@@ -1,0 +1,189 @@
+Lum: the settings button, and the window buttons above the page (docs/lum-ui-spec.md,
+"Bar"; fixes for checklist items 3 and 9).
+
+- The settings button (two sliders, 1.4 stroke, 38 x 38) at the right end of the bar, left
+  of the window buttons, with the same hover glow and press feedback. It opens the
+  settings (their own look is not designed yet); 120 px stay free for grabbing besides it.
+- In the Hidden and Clear modes the page lies under the bar and covered the window
+  buttons; they are now painted to their own layer kept above the page.
+
+--- a/chrome/browser/ui/views/toolbar/lum_tab_strip.cc
++++ b/chrome/browser/ui/views/toolbar/lum_tab_strip.cc
+@@ -21,6 +21,7 @@
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/chrome_pages.h"
+ #include "chrome/browser/ui/lum_theme.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/navigator/browser_navigator.h"
+@@ -453,6 +454,90 @@ class LumPlus : public views::View {
+ BEGIN_METADATA(LumPlus)
+ END_METADATA
+ 
++// The settings button (two sliders, 1.4 stroke), left of the window buttons.
++// Opens the settings; their own look is not designed yet.
++class LumSettingsButton : public views::View {
++  METADATA_HEADER(LumSettingsButton, views::View)
++
++ public:
++  explicit LumSettingsButton(BrowserWindowInterface* browser)
++      : browser_(browser) {
++    PrepareLayer(this);
++  }
++
++  void OnPaint(gfx::Canvas* canvas) override {
++    // 17 px icon from the 24 px viewBox:
++    // M5 8h8 M17 8h2 M5 16h2 M11 16h8, circles (15,8) and (9,16), r = 2.
++    const float s = 17.0f / 24.0f;
++    const float ox = (width() - 17) / 2.0f, oy = (height() - 17) / 2.0f;
++    const auto P = [&](float x, float y) {
++      return SkPoint::Make(ox + x * s, oy + y * s);
++    };
++    SkPathBuilder path;
++    path.moveTo(P(5, 8));
++    path.lineTo(P(13, 8));
++    path.moveTo(P(17, 8));
++    path.lineTo(P(19, 8));
++    path.moveTo(P(5, 16));
++    path.lineTo(P(7, 16));
++    path.moveTo(P(11, 16));
++    path.lineTo(P(19, 16));
++    path.addCircle(ox + 15 * s, oy + 8 * s, 2 * s);
++    path.addCircle(ox + 9 * s, oy + 16 * s, 2 * s);
++    const SkPath icon = path.detach();
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setStyle(cc::PaintFlags::kStroke_Style);
++    flags.setStrokeWidth(1.4f * s);
++    flags.setStrokeCap(cc::PaintFlags::kRound_Cap);
++    flags.setStrokeJoin(cc::PaintFlags::kRound_Join);
++    if (hovered_) {
++      cc::PaintFlags glow = flags;
++      glow.setColor(SkColorSetA(lum::BarText(), 0x99));
++      glow.setImageFilter(sk_make_sp<cc::BlurPaintFilter>(
++          1.5f, 1.5f, SkTileMode::kDecal, nullptr));
++      canvas->DrawPath(icon, glow);
++    }
++    flags.setColor(SkColorSetA(lum::BarText(), hovered_ ? 0xFF : 0xCC));
++    canvas->DrawPath(icon, flags);
++  }
++
++  bool OnMousePressed(const ui::MouseEvent& event) override {
++    if (event.IsOnlyLeftMouseButton()) {
++      LumPress(this, true, 0.8f);
++    }
++    return event.IsOnlyLeftMouseButton();
++  }
++
++  void OnMouseReleased(const ui::MouseEvent& event) override {
++    LumPress(this, false, 0.8f);
++    if (event.IsOnlyLeftMouseButton() && HitTestPoint(event.location())) {
++      chrome::ShowSettings(browser_);
++    }
++  }
++
++  void OnMouseEntered(const ui::MouseEvent& event) override {
++    hovered_ = true;
++    SchedulePaint();
++  }
++
++  void OnMouseExited(const ui::MouseEvent& event) override {
++    hovered_ = false;
++    SchedulePaint();
++  }
++
++  std::u16string GetRenderedTooltipText(const gfx::Point& p) const override {
++    return LumText(u"Ustawienia", u"Settings");
++  }
++
++ private:
++  const raw_ptr<BrowserWindowInterface> browser_;
++  bool hovered_ = false;
++};
++
++BEGIN_METADATA(LumSettingsButton)
++END_METADATA
++
+ }  // namespace
+ 
+ namespace {
+@@ -1169,7 +1254,7 @@ LumTabStrip::~LumTabStrip() {
+ 
+ void LumTabStrip::LayoutAt(const gfx::Point& origin, int max_width) {
+   origin_ = origin;
+-  max_width_ = std::max(0, max_width);
++  max_width_ = std::max(0, max_width - kBarHeight);
+   UpdateTabs();
+ }
+ 
+@@ -1411,6 +1496,10 @@ void LumTabStrip::CreateLine() {
+     fill_tracker_.SetView(fill_view);
+   }
+   if (parent()) {
++    auto* settings =
++        parent()->AddChildView(std::make_unique<LumSettingsButton>(browser_));
++    settings->SetProperty(views::kViewIgnoredByLayoutKey, true);
++    settings_tracker_.SetView(settings);
+     auto* glow = parent()->AddChildViewAt(std::make_unique<LumButtonGlow>(), 0);
+     glow->SetProperty(views::kViewIgnoredByLayoutKey, true);
+     glow->SetBoundsRect(parent()->GetLocalBounds());
+@@ -1419,6 +1508,7 @@ void LumTabStrip::CreateLine() {
+   UpdateLine(/*animate=*/false);
+   line()->SetShown(shown_);
+   ApplyBarVisibility(/*animate=*/false);
++  RaiseWindowButtons();
+   if (lum::GetBarMode() == lum::BarMode::kFull) {
+     SetShown(true);
+   }
+@@ -1563,6 +1653,10 @@ void LumTabStrip::UpdateLine(bool animate) {
+   if (!line_view || !line_view->parent() || !parent()) {
+     return;
+   }
++  if (views::View* settings = settings_tracker_.view()) {
++    settings->SetBounds(parent()->width() - kBarHeight, 0, kBarHeight,
++                        kBarHeight);
++  }
+   for (views::View* sibling : parent()->children()) {
+     if (views::IsViewClass<LumButtonGlow>(sibling)) {
+       sibling->SetBoundsRect(parent()->GetLocalBounds());
+@@ -1731,7 +1825,27 @@ void LumTabStrip::UpdateHover() {
+   SetAddressShown(keep_address);
+ }
+ 
++void LumTabStrip::RaiseWindowButtons() {
++  views::Widget* widget = GetWidget();
++  if (!lum::BarOverPage() || !widget || !widget->non_client_view() ||
++      !widget->non_client_view()->frame_view()) {
++    return;
++  }
++  for (views::View* child : widget->non_client_view()->frame_view()->children()) {
++    if (std::string_view(child->GetClassName()) ==
++        "BrowserCaptionButtonContainer") {
++      if (!child->layer()) {
++        PrepareLayer(child);
++      }
++      if (ui::Layer* layer_parent = child->layer()->parent()) {
++        layer_parent->StackAtTop(child->layer());
++      }
++    }
++  }
++}
++
+ void LumTabStrip::ApplyBarVisibility(bool animate) {
++  RaiseWindowButtons();
+   if (lum::GetBarMode() != lum::BarMode::kHidden || !parent() ||
+       !parent()->parent()) {
+     return;
+--- a/chrome/browser/ui/views/toolbar/lum_tab_strip.h
++++ b/chrome/browser/ui/views/toolbar/lum_tab_strip.h
+@@ -135,6 +135,9 @@ class LumTabStrip : public views::View,
+   void SetShown(bool shown);
+   // Hidden mode: the whole bar (and the window buttons) fades in and out.
+   void ApplyBarVisibility(bool animate);
++  // The window buttons stay above the page when the page lies under the bar.
++  void RaiseWindowButtons();
++  views::ViewTracker settings_tracker_;
+   void SetAddressShown(bool shown);
+ 
+   const raw_ptr<BrowserWindowInterface> browser_;

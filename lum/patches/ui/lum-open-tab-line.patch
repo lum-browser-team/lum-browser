@@ -1,0 +1,361 @@
+Lum: the open tab line (docs/lum-ui-spec.md, "Open tab line"; checklist item 1).
+
+Over the whole window width: from the top of the left window edge down to 37 px, around the
+open tab (t = 6, r = 8) and back up at the right edge, as in Lum Preview (renderer.js:
+pixelGrid, tabBump, strokeMain, strokeEdges, activeEdges, updateTrack).
+- 1.2 px rounded to whole device pixels, straight parts snapped to the device pixel grid.
+- Color --track (white 40 %); the parts along the window edges at 30 % of that.
+- Shown with the tabs: after 0.55 s, drawn from the left over 2 s (clip reveal), fading in
+  over 1.3 s; hidden: fades out over 0.5 s.
+- Slides to the newly opened tab over 0.42 s (ease-out cubic); a tab that is not visible
+  gives a straight line.
+- Owned by the BrowserView (spans the window, also under the window buttons), created after
+  the window exists.
+
+--- a/chrome/browser/ui/views/toolbar/lum_tab_strip.h
++++ b/chrome/browser/ui/views/toolbar/lum_tab_strip.h
+@@ -9,13 +9,16 @@
+ #include <string>
+ 
+ #include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/events/event_observer.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/views/view.h"
++#include "ui/views/view_tracker.h"
+ 
+ class BrowserWindowInterface;
++class LumOpenTabLine;
+ class TabStripModel;
+ 
+ namespace views {
+@@ -65,6 +68,9 @@ class LumTabStrip : public views::View,
+  private:
+   void Rebuild();
+   void UpdateTabs();
++  void CreateLine();
++  LumOpenTabLine* line();
++  void UpdateLine(bool animate);
+   void UpdateHover();
+   void SetShown(bool shown);
+   void SetAddressShown(bool shown);
+@@ -76,6 +82,10 @@ class LumTabStrip : public views::View,
+   int max_width_ = 0;
+   bool shown_ = false;
+   bool address_shown_ = true;
++  int line_tab_index_ = -1;
++  // The open tab line, owned by the BrowserView (it spans the whole window).
++  views::ViewTracker line_tracker_;
++  base::WeakPtrFactory<LumTabStrip> weak_factory_{this};
+ };
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_TOOLBAR_LUM_TAB_STRIP_H_
+--- a/chrome/browser/ui/views/toolbar/lum_tab_strip.cc
++++ b/chrome/browser/ui/views/toolbar/lum_tab_strip.cc
+@@ -5,12 +5,15 @@
+ #include "chrome/browser/ui/views/toolbar/lum_tab_strip.h"
+ 
+ #include <algorithm>
++#include <cmath>
++#include <optional>
+ #include <cstdlib>
+ #include <string>
+ #include <utility>
+ #include <vector>
+ 
+ #include "base/no_destructor.h"
++#include "base/task/sequenced_task_runner.h"
+ #include "base/time/time.h"
+ #include "chrome/app/chrome_command_ids.h"
+ #include "chrome/browser/ui/browser_commands.h"
+@@ -18,6 +21,7 @@
+ #include "chrome/browser/ui/tab_ui_helper.h"
+ #include "chrome/browser/ui/tabs/tab_enums.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/location_bar/location_bar_view.h"
+ #include "chrome/browser/ui/views/omnibox/omnibox_view_views.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
+@@ -33,6 +37,8 @@
+ #include "ui/gfx/font_list.h"
+ #include "ui/gfx/geometry/transform.h"
+ #include "ui/gfx/text_elider.h"
++#include "ui/gfx/animation/animation_delegate.h"
++#include "ui/gfx/animation/linear_animation.h"
+ #include "ui/gfx/text_utils.h"
+ #include "ui/views/animation/animation_builder.h"
+ #include "ui/views/event_monitor.h"
+@@ -60,6 +66,7 @@ constexpr int kAddressNear = 60;  // The address stays while the cursor is this
+ constexpr SkColor kChrome = SK_ColorWHITE;
+ constexpr SkColor kDim = SkColorSetARGB(0xAD, 0xFF, 0xFF, 0xFF);    // 68 %
+ constexpr SkColor kHoverFill = SkColorSetARGB(0x1F, 0xFF, 0xFF, 0xFF);  // 12 %
++constexpr SkColor kTrack = SkColorSetARGB(0x66, 0xFF, 0xFF, 0xFF);      // 40 %
+ 
+ constexpr base::TimeDelta kAppear = base::Milliseconds(800);
+ constexpr base::TimeDelta kStagger = base::Milliseconds(45);
+@@ -294,6 +301,174 @@ END_METADATA
+ 
+ }  // namespace
+ 
++namespace {
++
++class LumLineStroke : public views::View {
++  METADATA_HEADER(LumLineStroke, views::View)
++
++ public:
++  LumLineStroke(const std::optional<std::pair<float, float>>* tab, bool edges)
++      : tab_(tab), edges_(edges) {
++    PrepareLayer(this);
++    layer()->SetOpacity(0.0f);
++  }
++
++  void OnPaint(gfx::Canvas* canvas) override {
++    const float d = canvas->image_scale();
++    const int width_px = std::max(1, static_cast<int>(std::lround(1.2f * d)));
++    const float o = width_px % 2 ? 0.5f : 0.0f;
++    const auto snap = [d, o](float v) {
++      return (std::round(v * d - o) + o) / d;
++    };
++    constexpr float r = 8.0f;
++    const float b = snap(37.0f);
++    const float t = snap(6.0f);
++    const float xl = snap(0.6f);
++    const float xr = snap(width() - 0.6f);
++
++    SkPathBuilder path;
++    if (!edges_) {
++      path.moveTo(xl + r, b);
++      if (const std::optional<std::pair<float, float>>& tab = *tab_) {
++        const float left = snap(tab->first);
++        const float right = snap(tab->second);
++        path.lineTo(left - r, b);
++        path.quadTo(left, b, left, b - r);
++        path.lineTo(left, t + r);
++        path.quadTo(left, t, left + r, t);
++        path.lineTo(right - r, t);
++        path.quadTo(right, t, right, t + r);
++        path.lineTo(right, b - r);
++        path.quadTo(right, b, right + r, b);
++      }
++      path.lineTo(xr - r, b);
++    } else {
++      path.moveTo(xl, 0);
++      path.lineTo(xl, b - r);
++      path.quadTo(xl, b, xl + r, b);
++      path.moveTo(xr - r, b);
++      path.quadTo(xr, b, xr, b - r);
++      path.lineTo(xr, 0);
++    }
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setStyle(cc::PaintFlags::kStroke_Style);
++    flags.setStrokeWidth(width_px / d);
++    flags.setStrokeCap(cc::PaintFlags::kRound_Cap);
++    flags.setStrokeJoin(cc::PaintFlags::kRound_Join);
++    flags.setColor(kTrack);
++    canvas->DrawPath(path.detach(), flags);
++  }
++
++ private:
++  const raw_ptr<const std::optional<std::pair<float, float>>> tab_;
++  const bool edges_;
++};
++
++BEGIN_METADATA(LumLineStroke)
++END_METADATA
++
++}  // namespace
++
++// Lum: the open tab line (docs/lum-ui-spec.md, "Open tab line") over the whole
++// window width: it starts at the top of the left window edge, runs down to the
++// bottom of the bar, wraps around the open tab, continues and goes back up at
++// the right edge. Geometry from Lum Preview (renderer.js: pixelGrid, tabBump,
++// strokeMain, strokeEdges): a whole number of device pixels thick, straight
++// parts on the device pixel grid. The parts along the window edges are drawn
++// separately at 30 % of the line's opacity.
++class LumOpenTabLine : public views::View, public gfx::AnimationDelegate {
++  METADATA_HEADER(LumOpenTabLine, views::View)
++
++ public:
++  using Edges = std::pair<float, float>;  // Left and right of the open tab.
++
++  LumOpenTabLine() {
++    SetCanProcessEventsWithinSubtree(false);
++    main_ = AddChildView(std::make_unique<LumLineStroke>(&current_, false));
++    edges_ = AddChildView(std::make_unique<LumLineStroke>(&current_, true));
++    main_->layer()->SetClipRect(gfx::Rect(0, 0, 0, kBarHeight));
++  }
++
++  // `tab` in this view's coordinates, or nullopt for a straight line.
++  void SetTab(std::optional<Edges> tab, bool animate) {
++    if (!tab || !current_ || !animate) {
++      slide_.Stop();
++      from_ = to_ = current_ = tab;
++      SchedulePaintAll();
++      return;
++    }
++    from_ = current_;
++    to_ = tab;
++    slide_.Start();
++  }
++
++  void SetShown(bool shown) {
++    if (shown == shown_) {
++      return;
++    }
++    shown_ = shown;
++    // Shown: appears after 0.55 s, drawn from the left over 2 s, fades in over
++    // 1.3 s. Hidden: fades out over 0.5 s (#trackPath, #edgePath).
++    const base::TimeDelta delay =
++        shown ? base::Milliseconds(550) : base::TimeDelta();
++    views::AnimationBuilder()
++        .SetPreemptionStrategy(
++            ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET)
++        .Once()
++        .At(delay)
++        .SetDuration(base::Milliseconds(shown ? 2000 : 600))
++        .SetClipRect(main_, gfx::Rect(0, 0, shown ? 100000 : 0, kBarHeight),
++                     gfx::Tween::FAST_OUT_SLOW_IN)
++        .At(delay)
++        .SetDuration(base::Milliseconds(shown ? 1300 : 500))
++        .SetOpacity(main_, shown ? 1.0f : 0.0f, gfx::Tween::EASE_IN_OUT)
++        .At(delay)
++        .SetDuration(base::Milliseconds(shown ? 1300 : 500))
++        .SetOpacity(edges_, shown ? 0.3f : 0.0f, gfx::Tween::EASE_IN_OUT);
++  }
++
++  std::optional<Edges> current() const { return current_; }
++
++  // views::View:
++  void Layout(PassKey) override {
++    main_->SetBoundsRect(GetLocalBounds());
++    edges_->SetBoundsRect(GetLocalBounds());
++  }
++
++  // gfx::AnimationDelegate: the line slides to the new tab over 0.42 s.
++  void AnimationProgressed(const gfx::Animation* animation) override {
++    const double f = slide_.GetCurrentValue();
++    const double k = 1 - std::pow(1 - f, 3);
++    current_ = Edges(from_->first + (to_->first - from_->first) * k,
++                     from_->second + (to_->second - from_->second) * k);
++    main_->SchedulePaint();
++  }
++
++  void AnimationEnded(const gfx::Animation* animation) override {
++    current_ = to_;
++    main_->SchedulePaint();
++  }
++
++ private:
++  void SchedulePaintAll() {
++    main_->SchedulePaint();
++    edges_->SchedulePaint();
++  }
++
++  raw_ptr<views::View> main_;
++  raw_ptr<views::View> edges_;
++  gfx::LinearAnimation slide_{base::Milliseconds(420),
++                              gfx::LinearAnimation::kDefaultFrameRate, this};
++  std::optional<Edges> current_;
++  std::optional<Edges> from_;
++  std::optional<Edges> to_;
++  bool shown_ = false;
++};
++
++BEGIN_METADATA(LumOpenTabLine)
++END_METADATA
++
+ LumTabStrip::LumTabStrip(BrowserWindowInterface* browser)
+     : browser_(browser), model_(browser->GetTabStripModel()) {
+   SetCanProcessEventsWithinSubtree(false);
+@@ -330,6 +505,9 @@ void LumTabStrip::NewTab() {
+ }
+ 
+ void LumTabStrip::AddedToWidget() {
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(&LumTabStrip::CreateLine,
++                                weak_factory_.GetWeakPtr()));
+   event_monitor_ = views::EventMonitor::CreateWindowMonitor(
+       this, GetWidget()->GetNativeWindow(),
+       {ui::EventType::kMouseMoved, ui::EventType::kMouseEntered,
+@@ -340,6 +518,57 @@ void LumTabStrip::RemovedFromWidget() {
+   event_monitor_.reset();
+ }
+ 
++void LumTabStrip::CreateLine() {
++  if (line() || !GetWidget()) {
++    return;
++  }
++  BrowserView* browser_view = BrowserView::GetBrowserViewForBrowser(browser_);
++  if (!browser_view) {
++    return;
++  }
++  line_tracker_.SetView(
++      browser_view->AddChildView(std::make_unique<LumOpenTabLine>()));
++  UpdateLine(/*animate=*/false);
++  line()->SetShown(shown_);
++}
++
++LumOpenTabLine* LumTabStrip::line() {
++  return static_cast<LumOpenTabLine*>(line_tracker_.view());
++}
++
++void LumTabStrip::UpdateLine(bool animate) {
++  LumOpenTabLine* const line_view = line();
++  if (!line_view || !line_view->parent() || !parent()) {
++    return;
++  }
++  // Over the whole window width, level with the bar.
++  const gfx::Point bar_origin = views::View::ConvertPointToTarget(
++      parent(), line_view->parent(), gfx::Point());
++  line_view->SetBounds(0, bar_origin.y(), line_view->parent()->width(),
++                       kBarHeight);
++
++  // The open tab's edges, clipped to the tabs; a tab that is (almost) not
++  // visible gives a straight line (activeEdges() in renderer.js).
++  const int active = model_->active_index();
++  std::optional<LumOpenTabLine::Edges> edges;
++  if (active >= 0 && static_cast<size_t>(active) < children().size() - 1) {
++    const gfx::Point strip_origin =
++        views::View::ConvertPointToTarget(this, line_view, gfx::Point());
++    const views::View* tab = children()[active];
++    const float min_left = strip_origin.x();
++    const float max_right = strip_origin.x() + width();
++    const float left = strip_origin.x() + tab->x();
++    const float right = left + tab->width();
++    if (right > min_left + 12 && left < max_right - 12) {
++      edges = LumOpenTabLine::Edges(std::max(min_left, left),
++                                    std::min(max_right, right));
++    }
++  }
++  // Slide only when the open tab changed while the tabs are shown.
++  line_view->SetTab(edges, animate && shown_ && active != line_tab_index_);
++  line_tab_index_ = active;
++}
++
+ void LumTabStrip::OnTabStripModelChanged(
+     TabStripModel* tab_strip_model,
+     const TabStripModelChange& change,
+@@ -400,6 +629,7 @@ void LumTabStrip::UpdateTabs() {
+   children()[count]->SetBounds(x, 0, kBarHeight, kBarHeight);
+   x += kBarHeight;
+   SetBounds(origin_.x(), origin_.y(), std::min(x, max_width_), kBarHeight);
++  UpdateLine(/*animate=*/true);
+ }
+ 
+ void LumTabStrip::UpdateHover() {
+@@ -438,6 +668,12 @@ void LumTabStrip::SetShown(bool shown) {
+   for (size_t i = 0; i < children().size(); ++i) {
+     AnimateIn(children()[i], shown_, static_cast<int>(i), /*animate=*/true);
+   }
++  if (LumOpenTabLine* line_view = line()) {
++    if (shown_) {
++      UpdateLine(/*animate=*/false);
++    }
++    line_view->SetShown(shown_);
++  }
+ }
+ 
+ void LumTabStrip::SetAddressShown(bool shown) {

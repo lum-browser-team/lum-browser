@@ -1,0 +1,477 @@
+Lum: themes, style and window buttons as options (docs/lum-ui-spec.md, "Themes",
+"Settings"; checklist item 10).
+
+The settings page is not designed yet, so the options are chrome://flags entries (next to
+ungoogled-chromium's own flags), read through chrome/browser/ui/lum_theme.h:
+- lum-theme: Black (default), Graphite, Gray, Light gray, White, Mint, Sky, Lavender, Rose;
+  a custom color with --lum-theme=#RRGGBB. The bar above the line and the start page
+  background share the color; icons and text are dark on a light color (threshold 0.55),
+  with the matching --chrome/--dim/--hov/--track colors.
+- lum-style: Round (default) or Square (r = 0 for tabs, the line, the tab fill; window
+  buttons as - [] x in the same size and position).
+- lum-window-buttons: Colored (default; darker #16A34A/#C98A00/#E5483E on a light bar) or
+  Plain (the icon color).
+
+--- a/chrome/browser/resources/new_tab_page_third_party/new_tab_page_third_party.html
++++ b/chrome/browser/resources/new_tab_page_third_party/new_tab_page_third_party.html
+@@ -1,7 +1,7 @@
+ <!doctype html>
+ <!-- Lum: start page (new tab). One field in the middle: a phrase is searched, an address is opened.
+      Design: Lum Preview (docs/lum-ui-spec.md, "New tab"). No network requests. -->
+-<html dir="$i18n{textdirection}" lang="$i18n{language}">
++<html dir="$i18n{textdirection}" lang="$i18n{language}" data-theme="$i18n{lumTheme}">
+   <head>
+     <meta charset="utf-8">
+     <title>$i18n{title}</title>
+--- a/chrome/browser/resources/new_tab_page_third_party/new_tab_page_third_party.ts
++++ b/chrome/browser/resources/new_tab_page_third_party/new_tab_page_third_party.ts
+@@ -7,6 +7,27 @@
+ 
+ const SEARCH_URL = 'https://www.google.com/search?q=';
+ 
++// Colors from the theme (lumTheme() in ui-preview/start.js): the background is
++// the theme color, the text light on a dark one and dark (tinted with the
++// background) on a light one; the rest is derived in the page's CSS.
++function applyTheme(bg: string) {
++  if (!/^#[0-9a-f]{6}$/i.test(bg)) {
++    bg = '#000000';
++  }
++  const r = parseInt(bg.slice(1, 3), 16);
++  const g = parseInt(bg.slice(3, 5), 16);
++  const b = parseInt(bg.slice(5, 7), 16);
++  const light = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 > 0.55;
++  const root = document.documentElement.style;
++  root.setProperty('--bg', bg);
++  root.setProperty(
++      '--text',
++      light ? `color-mix(in srgb, ${bg} 12%, #141518)` :
++              `color-mix(in srgb, ${bg} 8%, #F2F2F4)`);
++  root.setProperty('color-scheme', light ? 'light' : 'dark');
++}
++applyTheme(document.documentElement.dataset['theme'] || '');
++
+ interface Strings {
+   placeholder: string;
+   search: string;
+--- a/chrome/browser/ui/color/chrome_color_mixers.cc
++++ b/chrome/browser/ui/color/chrome_color_mixers.cc
+@@ -23,6 +23,7 @@
+ #include "chrome/browser/ui/color/omnibox_color_mixer.h"
+ #include "chrome/browser/ui/color/product_specifications_color_mixer.h"
+ #include "chrome/browser/ui/color/tab_strip_color_mixer.h"
++#include "chrome/browser/ui/lum_theme.h"
+ #include "ui/color/color_provider_utils.h"
+ #include "ui/color/color_id.h"
+ #include "ui/color/color_mixer.h"
+@@ -76,8 +77,9 @@ bool ChromeColorProviderUtilsCallbacks::ColorIdToCSSColorId(
+ // with light icons and text, no hover backgrounds, no separators.
+ static void AddLumColorMixer(ui::ColorProvider* provider) {
+   ui::ColorMixer& mixer = provider->AddMixer();
+-  const SkColor theme = SK_ColorBLACK;
+-  const SkColor text = SkColorSetRGB(0xEC, 0xEC, 0xEC);
++  const SkColor theme = lum::ThemeColor();
++  const SkColor text = lum::ThemeIsLight() ? SkColorSetRGB(0x16, 0x18, 0x1B)
++                                           : SkColorSetRGB(0xEC, 0xEC, 0xEC);
+   for (ui::ColorId id :
+        {kColorToolbar, kColorLocationBarBackground,
+         kColorLocationBarBackgroundHovered,
+--- /dev/null
++++ b/chrome/browser/ui/lum_theme.h
+@@ -0,0 +1,104 @@
++// Copyright 2026 The Lum Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_LUM_THEME_H_
++#define CHROME_BROWSER_UI_LUM_THEME_H_
++
++// Lum: theme, style and window button options (docs/lum-ui-spec.md, "Themes",
++// "Settings"). Until the settings page is designed they are chrome://flags
++// entries (lum-theme, lum-style, lum-window-buttons), read from the command
++// line the flags turn into. A custom theme color: --lum-theme=#RRGGBB.
++
++#include <cstdint>
++#include <cstdlib>
++#include <string>
++
++#include "base/command_line.h"
++#include "third_party/skia/include/core/SkColor.h"
++
++namespace lum {
++
++// The bar above the line and the new tab background share this color.
++inline SkColor ThemeColor() {
++  const std::string value =
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lum-theme");
++  struct Named {
++    const char* name;
++    SkColor color;
++  };
++  static constexpr Named kThemes[] = {
++      {"black", SkColorSetRGB(0x00, 0x00, 0x00)},
++      {"graphite", SkColorSetRGB(0x1C, 0x1D, 0x20)},
++      {"gray", SkColorSetRGB(0x3A, 0x3B, 0x40)},
++      {"light-gray", SkColorSetRGB(0xDF, 0xE0, 0xE3)},
++      {"white", SkColorSetRGB(0xFA, 0xFA, 0xFA)},
++      {"mint", SkColorSetRGB(0xCF, 0xEB, 0xDD)},
++      {"sky", SkColorSetRGB(0xCF, 0xE3, 0xF3)},
++      {"lavender", SkColorSetRGB(0xDC, 0xD3, 0xF2)},
++      {"rose", SkColorSetRGB(0xF3, 0xD3, 0xDE)},
++  };
++  for (const Named& theme : kThemes) {
++    if (value == theme.name) {
++      return theme.color;
++    }
++  }
++  if (value.size() == 7 && value[0] == '#') {
++    char* end = nullptr;
++    const unsigned long rgb = std::strtoul(value.c_str() + 1, &end, 16);
++    if (end && *end == '\0') {
++      return SkColorSetA(static_cast<SkColor>(rgb), 0xFF);
++    }
++  }
++  return SK_ColorBLACK;
++}
++
++// Light colors get dark icons and text (threshold 0.55, as in Lum Preview).
++inline bool IsLight(SkColor color) {
++  return (0.2126 * SkColorGetR(color) + 0.7152 * SkColorGetG(color) +
++          0.0722 * SkColorGetB(color)) /
++             255 >
++         0.55;
++}
++
++inline bool ThemeIsLight() {
++  return IsLight(ThemeColor());
++}
++
++// Style "Square": no rounding in the bar (tabs, line, window buttons).
++inline bool SquareStyle() {
++  return base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++             "lum-style") == "square";
++}
++
++// Window buttons "Plain": the same color as the other icons.
++inline bool PlainWindowButtons() {
++  return base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++             "lum-window-buttons") == "plain";
++}
++
++// Bar colors (--chrome, --dim, --hov, --track in ui-preview/style.css).
++inline SkColor BarText() {
++  return ThemeIsLight() ? SkColorSetRGB(0x16, 0x18, 0x1B) : SK_ColorWHITE;
++}
++inline SkColor BarDim() {
++  return ThemeIsLight() ? SkColorSetARGB(0xA8, 0x16, 0x18, 0x1B)
++                        : SkColorSetARGB(0xAD, 0xFF, 0xFF, 0xFF);
++}
++inline SkColor BarHover() {
++  return ThemeIsLight() ? SkColorSetARGB(0x12, 0x00, 0x00, 0x00)
++                        : SkColorSetARGB(0x1F, 0xFF, 0xFF, 0xFF);
++}
++inline SkColor BarTrack() {
++  return ThemeIsLight() ? SkColorSetARGB(0x47, 0x16, 0x18, 0x1B)
++                        : SkColorSetARGB(0x66, 0xFF, 0xFF, 0xFF);
++}
++
++// Corner radius of tabs and the line (r = 8, 0 in the Square style).
++inline float Radius() {
++  return SquareStyle() ? 0.0f : 8.0f;
++}
++
++}  // namespace lum
++
++#endif  // CHROME_BROWSER_UI_LUM_THEME_H_
+--- a/chrome/browser/ui/views/frame/windows_caption_button.cc
++++ b/chrome/browser/ui/views/frame/windows_caption_button.cc
+@@ -12,6 +12,7 @@
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/frame/window_frame_util.h"
+ #include "chrome/browser/ui/layout_constants.h"
++#include "chrome/browser/ui/lum_theme.h"
+ #include "chrome/browser/ui/views/frame/browser_frame_view_win.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/frame/layout/browser_view_layout_params.h"
+@@ -208,19 +209,27 @@ void WindowsCaptionButton::PaintSymbol(gfx::Canvas* canvas) {
+   // (yellow), close = circle (red). Dimmer when idle or the window is inactive,
+   // full color on hover.
+   if (true) {
++    // Colored (darker on a light bar) or Plain (the icon color).
++    const bool light = lum::ThemeIsLight();
+     SkColor color;
+     switch (button_type_) {
+       case VIEW_ID_MINIMIZE_BUTTON:
+-        color = SkColorSetRGB(0x3D, 0xDC, 0x84);
++        color = light ? SkColorSetRGB(0x16, 0xA3, 0x4A)
++                      : SkColorSetRGB(0x3D, 0xDC, 0x84);
+         break;
+       case VIEW_ID_MAXIMIZE_BUTTON:
+       case VIEW_ID_RESTORE_BUTTON:
+-        color = SkColorSetRGB(0xF5, 0xC5, 0x42);
++        color = light ? SkColorSetRGB(0xC9, 0x8A, 0x00)
++                      : SkColorSetRGB(0xF5, 0xC5, 0x42);
+         break;
+       default:
+-        color = SkColorSetRGB(0xFF, 0x5F, 0x57);
++        color = light ? SkColorSetRGB(0xE5, 0x48, 0x3E)
++                      : SkColorSetRGB(0xFF, 0x5F, 0x57);
+         break;
+     }
++    if (lum::PlainWindowButtons()) {
++      color = lum::BarText();
++    }
+     const double hover = GetState() == STATE_PRESSED
+                              ? 1.0
+                              : hover_animation().GetCurrentValue();
+@@ -231,7 +240,26 @@ void WindowsCaptionButton::PaintSymbol(gfx::Canvas* canvas) {
+     const gfx::PointF c = gfx::RectF(GetContentsBounds()).CenterPoint();
+     constexpr float kHalfWidth = 6.0f;
+     SkPathBuilder path;
+-    switch (button_type_) {
++    if (lum::SquareStyle()) {
++      constexpr float h = 5.0f;
++      switch (button_type_) {
++        case VIEW_ID_MINIMIZE_BUTTON:
++          path.moveTo(c.x() - h, c.y());
++          path.lineTo(c.x() + h, c.y());
++          break;
++        case VIEW_ID_MAXIMIZE_BUTTON:
++        case VIEW_ID_RESTORE_BUTTON:
++          path.addRect(SkRect::MakeLTRB(c.x() - h + 0.5f, c.y() - h + 0.5f,
++                                        c.x() + h - 0.5f, c.y() + h - 0.5f));
++          break;
++        default:
++          path.moveTo(c.x() - h, c.y() - h);
++          path.lineTo(c.x() + h, c.y() + h);
++          path.moveTo(c.x() + h, c.y() - h);
++          path.lineTo(c.x() - h, c.y() + h);
++          break;
++      }
++    } else switch (button_type_) {
+       case VIEW_ID_MINIMIZE_BUTTON:
+         path.moveTo(c.x() - kHalfWidth, c.y() - 2.5f);
+         path.quadTo(c.x(), c.y() + 4.5f, c.x() + kHalfWidth, c.y() - 2.5f);
+--- a/chrome/browser/ui/views/toolbar/lum_tab_strip.cc
++++ b/chrome/browser/ui/views/toolbar/lum_tab_strip.cc
+@@ -21,6 +21,7 @@
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/lum_theme.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/navigator/browser_navigator.h"
+ #include "chrome/browser/ui/navigator/browser_navigator_params.h"
+@@ -85,10 +86,6 @@ constexpr int kCloseSize = 20;
+ constexpr int kPlusMarginLeft = 2;
+ constexpr int kAddressNear = 60;  // The address stays while the cursor is this close.
+ 
+-constexpr SkColor kChrome = SK_ColorWHITE;
+-constexpr SkColor kDim = SkColorSetARGB(0xAD, 0xFF, 0xFF, 0xFF);    // 68 %
+-constexpr SkColor kHoverFill = SkColorSetARGB(0x1F, 0xFF, 0xFF, 0xFF);  // 12 %
+-constexpr SkColor kTrack = SkColorSetARGB(0x66, 0xFF, 0xFF, 0xFF);      // 40 %
+ constexpr SkColor kInkOnLight = SkColorSetRGB(0x16, 0x18, 0x1B);  // --tab-ink
+ 
+ constexpr base::TimeDelta kAppear = base::Milliseconds(800);
+@@ -211,8 +208,8 @@ class LumTab : public views::View, public ui::SimpleMenuModel::Delegate {
+   // views::View:
+   void OnPaint(gfx::Canvas* canvas) override {
+     const SkColor color = active_ ? (strip_->page_light() ? kInkOnLight
+-                                                          : kChrome)
+-                                  : (hovered_ ? kChrome : kDim);
++                                                          : lum::BarText())
++                                  : (hovered_ ? lum::BarText() : lum::BarDim());
+     const bool close_visible = hovered_;
+     const gfx::Rect close = CloseRect();
+ 
+@@ -220,7 +217,7 @@ class LumTab : public views::View, public ui::SimpleMenuModel::Delegate {
+       // A solid layer on top while dragged (.tab.dragging::before): the tab
+       // color, its outline, rounded top corners; nothing shows through it.
+       SkPathBuilder shape;
+-      const float w = width(), h = height(), r = 8;
++      const float w = width(), h = height(), r = lum::Radius();
+       shape.moveTo(0.5f, h);
+       shape.lineTo(0.5f, r);
+       shape.quadTo(0.5f, 0.5f, r, 0.5f);
+@@ -236,7 +233,7 @@ class LumTab : public views::View, public ui::SimpleMenuModel::Delegate {
+       outline.setAntiAlias(true);
+       outline.setStyle(cc::PaintFlags::kStroke_Style);
+       outline.setStrokeWidth(1.0f);
+-      outline.setColor(kTrack);
++      outline.setColor(lum::BarTrack());
+       canvas->DrawPath(path, outline);
+     }
+ 
+@@ -260,8 +257,8 @@ class LumTab : public views::View, public ui::SimpleMenuModel::Delegate {
+       if (close_hovered_) {
+         cc::PaintFlags fill;
+         fill.setAntiAlias(true);
+-        fill.setColor(kHoverFill);
+-        canvas->DrawRoundRect(close, 6, fill);
++        fill.setColor(lum::BarHover());
++        canvas->DrawRoundRect(close, lum::SquareStyle() ? 0 : 6, fill);
+       }
+       const gfx::PointF c = gfx::RectF(close).CenterPoint();
+       constexpr float kHalf = 11.0f / 2 * 0.62f;
+@@ -275,7 +272,7 @@ class LumTab : public views::View, public ui::SimpleMenuModel::Delegate {
+       flags.setStyle(cc::PaintFlags::kStroke_Style);
+       flags.setStrokeWidth(1.5f);
+       flags.setStrokeCap(cc::PaintFlags::kRound_Cap);
+-      flags.setColor(SkColorSetA(kChrome, close_hovered_ ? 0xFF : 0xD9));
++      flags.setColor(SkColorSetA(lum::BarText(), close_hovered_ ? 0xFF : 0xD9));
+       canvas->DrawPath(path.detach(), flags);
+     }
+   }
+@@ -407,12 +404,12 @@ class LumPlus : public views::View {
+     const SkPath plus = path.detach();
+     if (hovered_) {
+       cc::PaintFlags glow = flags;
+-      glow.setColor(SkColorSetA(kChrome, 0x99));
++      glow.setColor(SkColorSetA(lum::BarText(), 0x99));
+       glow.setImageFilter(sk_make_sp<cc::BlurPaintFilter>(
+           1.5f, 1.5f, SkTileMode::kDecal, nullptr));
+       canvas->DrawPath(plus, glow);
+     }
+-    flags.setColor(SkColorSetA(kChrome, hovered_ ? 0xFF : 0xCC));
++    flags.setColor(SkColorSetA(lum::BarText(), hovered_ ? 0xFF : 0xCC));
+     canvas->DrawPath(plus, flags);
+   }
+ 
+@@ -464,7 +461,7 @@ SkPath UnderLineShape(float width, float d) {
+   const int width_px = std::max(1, static_cast<int>(std::lround(1.2f * d)));
+   const float o = width_px % 2 ? 0.5f : 0.0f;
+   const auto snap = [d, o](float v) { return (std::round(v * d - o) + o) / d; };
+-  constexpr float r = 8.0f;
++  const float r = lum::Radius();
+   const float b = snap(37.0f);
+   const float xl = snap(0.6f);
+   const float xr = snap(width - 0.6f);
+@@ -488,7 +485,7 @@ SkPath TabInsideShape(float left, float right, float d) {
+   const int width_px = std::max(1, static_cast<int>(std::lround(1.2f * d)));
+   const float o = width_px % 2 ? 0.5f : 0.0f;
+   const auto snap = [d, o](float v) { return (std::round(v * d - o) + o) / d; };
+-  constexpr float r = 8.0f;
++  const float r = lum::Radius();
+   const float b = snap(37.0f);
+   const float t = snap(6.0f);
+   left = snap(left);
+@@ -729,7 +726,7 @@ class LumFieldIcon : public views::View {
+     flags.setStrokeWidth(1.6f * s * 24 / 14);
+     flags.setStrokeCap(cc::PaintFlags::kRound_Cap);
+     flags.setStrokeJoin(cc::PaintFlags::kRound_Join);
+-    flags.setColor(kChrome);
++    flags.setColor(lum::BarText());
+     canvas->DrawPath(path.detach(), flags);
+   }
+ 
+@@ -963,7 +960,7 @@ class LumLineStroke : public views::View {
+     const auto snap = [d, o](float v) {
+       return (std::round(v * d - o) + o) / d;
+     };
+-    constexpr float r = 8.0f;
++    const float r = lum::Radius();
+     const float b = snap(37.0f);
+     const float t = snap(6.0f);
+     const float xl = snap(0.6f);
+@@ -999,7 +996,7 @@ class LumLineStroke : public views::View {
+     flags.setStrokeWidth(width_px / d);
+     flags.setStrokeCap(cc::PaintFlags::kRound_Cap);
+     flags.setStrokeJoin(cc::PaintFlags::kRound_Join);
+-    flags.setColor(kTrack);
++    flags.setColor(lum::BarTrack());
+     canvas->DrawPath(path.detach(), flags);
+   }
+ 
+@@ -1109,7 +1106,7 @@ class LumOpenTabLine : public views::View, public gfx::AnimationDelegate {
+   }
+ 
+   raw_ptr<views::View> under_;
+-  SkColor page_color_ = SK_ColorBLACK;
++  SkColor page_color_ = lum::ThemeColor();
+   raw_ptr<views::View> main_;
+   raw_ptr<views::View> edges_;
+   gfx::LinearAnimation slide_{base::Milliseconds(420),
+@@ -1125,6 +1122,8 @@ END_METADATA
+ 
+ LumTabStrip::LumTabStrip(BrowserWindowInterface* browser)
+     : browser_(browser), model_(browser->GetTabStripModel()) {
++  page_color_ = lum::ThemeColor();
++  page_light_ = lum::ThemeIsLight();
+   SetCanProcessEventsWithinSubtree(false);
+   model_->AddObserver(this);
+   Rebuild();
+--- a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_ui.cc
++++ b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_ui.cc
+@@ -4,6 +4,9 @@
+ 
+ #include "chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_ui.h"
+ 
++#include "base/strings/stringprintf.h"
++#include "chrome/browser/ui/lum_theme.h"
++
+ #include <memory>
+ #include <utility>
+ 
+@@ -178,6 +181,13 @@ void CreateAndAddNewTabPageThirdPartyUiHtmlSource(Profile* profile,
+   source->AddString("shortcutAlreadyExists", "");
+   source->AddString("urlField", "");
+ 
++  // Lum: the start page background is the theme color.
++  const SkColor lum_theme = lum::ThemeColor();
++  source->AddString("lumTheme",
++                    base::StringPrintf("#%02X%02X%02X", SkColorGetR(lum_theme),
++                                       SkColorGetG(lum_theme),
++                                       SkColorGetB(lum_theme)));
++
+   webui::SetupWebUIDataSource(
+       source, kNewTabPageThirdPartyResources,
+       IDR_NEW_TAB_PAGE_THIRD_PARTY_NEW_TAB_PAGE_THIRD_PARTY_HTML);
+--- a/chrome/browser/ungoogled_flag_choices.h
++++ b/chrome/browser/ungoogled_flag_choices.h
+@@ -116,4 +116,27 @@ const FeatureEntry::FeatureVariation kSpoofWebGLChoices[] = {
+     {"NVIDIA GeForce GTX 980", kSpoofWebGL_Nvidia, nullptr},
+     {"Qualcomm Adreno 610", kSpoofWebGL_Qualcomm, nullptr},
+ };
++// Lum: theme, style and window buttons (docs/lum-ui-spec.md, "Themes").
++const FeatureEntry::Choice kLumThemeChoices[] = {
++    {flags_ui::kGenericExperimentChoiceDefault, "", ""},
++    {"Black", "lum-theme", "black"},
++    {"Graphite", "lum-theme", "graphite"},
++    {"Gray", "lum-theme", "gray"},
++    {"Light gray", "lum-theme", "light-gray"},
++    {"White", "lum-theme", "white"},
++    {"Mint", "lum-theme", "mint"},
++    {"Sky", "lum-theme", "sky"},
++    {"Lavender", "lum-theme", "lavender"},
++    {"Rose", "lum-theme", "rose"},
++};
++const FeatureEntry::Choice kLumStyleChoices[] = {
++    {flags_ui::kGenericExperimentChoiceDefault, "", ""},
++    {"Round", "lum-style", "round"},
++    {"Square", "lum-style", "square"},
++};
++const FeatureEntry::Choice kLumWindowButtonsChoices[] = {
++    {flags_ui::kGenericExperimentChoiceDefault, "", ""},
++    {"Colored", "lum-window-buttons", "colored"},
++    {"Plain", "lum-window-buttons", "plain"},
++};
+ #endif  // CHROME_BROWSER_UNGOOGLED_FLAG_CHOICES_H_
+--- a/chrome/browser/ungoogled_flag_entries.h
++++ b/chrome/browser/ungoogled_flag_entries.h
+@@ -149,4 +149,17 @@
+      "Hides the close, minimize, and maximize buttons on browser-drawn title "
+      "bars and reclaims their space for tabs. ungoogled-chromium flag.",
+      kOsDesktop, SINGLE_VALUE_TYPE("hide-window-buttons")},
++    {"lum-theme",
++     "Lum theme",
++     "The color of Lum's bar and new tab page (Black by default). A custom "
++     "color: --lum-theme=#RRGGBB. Lum flag.",
++     kOsDesktop, MULTI_VALUE_TYPE(kLumThemeChoices)},
++    {"lum-style",
++     "Lum style",
++     "Round (default) or Square: no rounding in the bar. Lum flag.",
++     kOsDesktop, MULTI_VALUE_TYPE(kLumStyleChoices)},
++    {"lum-window-buttons",
++     "Lum window buttons",
++     "Colored (default) or Plain: the same color as the other icons. Lum flag.",
++     kOsDesktop, MULTI_VALUE_TYPE(kLumWindowButtonsChoices)},
+ #endif  // CHROME_BROWSER_UNGOOGLED_FLAG_ENTRIES_H_

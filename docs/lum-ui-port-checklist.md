@@ -34,30 +34,31 @@
 
 The order puts what defines Lum's look first.
 
-1. [ ] **The open tab line**: spec "Open tab line". Starts at the top of the left window edge, runs at 37 px, wraps the
+1. [x] **The open tab line**: spec "Open tab line". Starts at the top of the left window edge, runs at 37 px, wraps the
        open tab (t=6, r=8), goes back up at the right edge. Edge parts at 30 % opacity. Slides on tab switch (0.42 s),
        appears with 0.55 s delay and is drawn from the left over 2 s. Whole device pixels thick, snapped to the pixel grid.
        Reference: `pixelGrid()`, `tabBump()`, `trackD()`, `strokeMain()`, `strokeEdges()` in `renderer.js`.
-2. [ ] **Colors under the line**: the inside of the open tab, its bottom outward curves, the corner pockets and the strip
+2. [x] **Colors under the line**: the inside of the open tab, its bottom outward curves, the corner pockets and the strip
        under the line all in the page color; the theme color strictly above the line. The page color = the most common
        exact color of the 2 px pixel row right under the tab. Sample only after load + paint, keep the old color while
        loading. Tab text light/dark by that color. Reference: `underShape()`, `setShapes()`, `updateTone()`, the `sample`
        handler in `main.js`.
-3. [ ] **Hidden mode (the default)**: page in the full window, bar invisible and click-through; appears when the cursor
+3. [x] **Hidden mode (the default)**: page in the full window, bar invisible and click-through; appears when the cursor
        enters the top 38 px, stays within 80 px of the top. While shown, the page under it ignores clicks.
-4. [ ] **Plus as an input field** (and Ctrl+T): no tab until Enter, Esc closes it; Ctrl+L behavior; the link/search detection rules.
-5. [ ] **Tab context menu**: *Copy link* (with the "Link copied" message), *Show QR code*, *Close tab*. The QR dialog
-       (reuse Chromium's QR generator, our look).
-6. [ ] **Drag tabs to reorder**: 5 px threshold, swap past the neighbor's middle, the dragged tab is a solid layer on top
+4. [x] **Plus as an input field** (and Ctrl+T): no tab until Enter, Esc closes it; Ctrl+L behavior; the link/search detection rules.
+5. [x] **Tab context menu**: *Copy link* (with the "Link copied" message), *Show QR code*, *Close tab*. The QR dialog
+       (reuse Chromium's QR generator, our look). **Open:** the menu and the QR dialog still use Chromium's look.
+6. [x] **Drag tabs to reorder**: 5 px threshold, swap past the neighbor's middle, the dragged tab is a solid layer on top
        with no line under it, settles in 0.18 s. No tearing out into a new window.
-7. [ ] **Mouse wheel scrolls the tabs** when they do not fit; the plus stays visible.
-8. [ ] **Button feedback**: hover glow (`drop-shadow(0 0 3px)`, 0.45 s), press to 80 %, springy return.
-9. [ ] **Other bar modes**: Clear (docking at the top, dark shade when scrolled, hysteresis ≤ 40 px), Always visible, Full.
-10. [ ] **Themes, Style (Round / Square, r=0), Window buttons Colored / Plain**. The settings page design is not ready
+7. [x] **Mouse wheel scrolls the tabs** when they do not fit; the plus stays visible.
+8. [x] **Button feedback**: hover glow (`drop-shadow(0 0 3px)`, 0.45 s), press to 80 %, springy return.
+9. [x] **Other bar modes**: Clear (docking at the top, dark shade when scrolled, hysteresis ≤ 40 px), Always visible, Full.
+       **Open:** Clear mode docking at the top (needs the page scroll position) and the full 84 px shade.
+10. [x] **Themes, Style (Round / Square, r=0), Window buttons Colored / Plain**. The settings page design is not ready
         (olehnykorovych designs it). Until then keep these as prefs (or `chrome://flags` entries) with no settings UI.
-11. [ ] **Small things**: thin scrollbar, the "Couldn't open the page" screen in the theme color, "new window" links open a tab
+11. [x] **Small things**: thin scrollbar, the "Couldn't open the page" screen in the theme color, "new window" links open a tab
         only after a user click, shortcuts from the spec.
-12. [ ] **Downloads** straight to the Downloads folder, no dialog, no download bubble or bar, " (1)" for existing names.
+12. [x] **Downloads** straight to the Downloads folder, no dialog, no download bubble or bar, " (1)" for existing names.
 
 ## Waiting for a decision (do not build yet)
 

@@ -1,0 +1,402 @@
+Lum: bar modes (docs/lum-ui-spec.md, "Modes"; checklist items 3 and 9).
+
+A chrome://flags entry "lum-bar": Hidden (default), Clear, Always visible, Full.
+- Hidden: the page fills the whole window and Lum's bar (the top container, painted to a
+  layer and stacked above the page, like Chromium's immersive mode) lies over it. The bar,
+  the line strip and the window buttons are invisible and click-through; the bar fades in
+  (0.25 s) when the cursor enters the top 38 px of the window (also a few px above it) and
+  stays while the cursor is within 80 px of the top. While it is shown the page under it
+  gets no clicks; while hidden, the whole top of the window (window buttons included)
+  belongs to the page.
+- Always visible: the page starts below the bar; tabs and the line on bar hover.
+- Full: like Always visible, with the tabs and the line always shown.
+- Clear: the page under a transparent bar with a dark shade behind it (the spec's
+  gradient), the bar never hides.
+
+Also: views that take no clicks (Lum's glow and tab fill layers, hidden tabs) no longer
+block dragging the window by the empty parts of the bar.
+
+Not yet (to do): Clear mode "docking" (the page below the bar while scrolled to the very
+top, with the 0.22 s top animation and the <= 40 px hysteresis) needs the page's scroll
+position from the renderer; the shade is cut at the bar's bottom (38 px, not 84 px). The
+start page field keeps its position relative to the page, not to the window, in the
+Always visible / Full modes.
+
+--- a/chrome/browser/ui/color/chrome_color_mixers.cc
++++ b/chrome/browser/ui/color/chrome_color_mixers.cc
+@@ -78,10 +78,15 @@ bool ChromeColorProviderUtilsCallbacks::ColorIdToCSSColorId(
+ static void AddLumColorMixer(ui::ColorProvider* provider) {
+   ui::ColorMixer& mixer = provider->AddMixer();
+   const SkColor theme = lum::ThemeColor();
++  // Clear mode: the bar stays transparent (the shade behind it is painted by
++  // Lum's bar itself).
++  const SkColor bar = lum::GetBarMode() == lum::BarMode::kClear
++                          ? SK_ColorTRANSPARENT
++                          : theme;
+   const SkColor text = lum::ThemeIsLight() ? SkColorSetRGB(0x16, 0x18, 0x1B)
+                                            : SkColorSetRGB(0xEC, 0xEC, 0xEC);
+   for (ui::ColorId id :
+-       {kColorToolbar, kColorLocationBarBackground,
++       {kColorLocationBarBackground,
+         kColorLocationBarBackgroundHovered,
+         kColorToolbarBackgroundSubtleEmphasis,
+         kColorToolbarBackgroundSubtleEmphasisHovered,
+@@ -90,6 +95,7 @@ static void AddLumColorMixer(ui::ColorProvider* provider) {
+         kColorToolbarTopSeparatorFrameInactive}) {
+     mixer[id] = ui::ColorTransform(theme);
+   }
++  mixer[kColorToolbar] = ui::ColorTransform(bar);
+   mixer[ui::kColorFrameActive] = ui::ColorTransform(theme);
+   mixer[ui::kColorFrameInactive] = ui::ColorTransform(theme);
+   for (ui::ColorId id :
+--- a/chrome/browser/ui/lum_theme.h
++++ b/chrome/browser/ui/lum_theme.h
+@@ -94,6 +94,31 @@ inline SkColor BarTrack() {
+                         : SkColorSetARGB(0x66, 0xFF, 0xFF, 0xFF);
+ }
+ 
++// Bar mode (docs/lum-ui-spec.md, "Modes"): Hidden (default), Clear, Always
++// visible, Full.
++enum class BarMode { kHidden, kClear, kAlways, kFull };
++
++inline BarMode GetBarMode() {
++  const std::string value =
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("lum-bar");
++  if (value == "clear") {
++    return BarMode::kClear;
++  }
++  if (value == "always") {
++    return BarMode::kAlways;
++  }
++  if (value == "full") {
++    return BarMode::kFull;
++  }
++  return BarMode::kHidden;
++}
++
++// Hidden and Clear: the page fills the whole window and the bar lies over it.
++inline bool BarOverPage() {
++  const BarMode mode = GetBarMode();
++  return mode == BarMode::kHidden || mode == BarMode::kClear;
++}
++
+ // Corner radius of tabs and the line (r = 8, 0 in the Square style).
+ inline float Radius() {
+   return SquareStyle() ? 0.0f : 8.0f;
+--- a/chrome/browser/ui/views/frame/browser_frame_view_win.cc
++++ b/chrome/browser/ui/views/frame/browser_frame_view_win.cc
+@@ -343,7 +343,9 @@ int BrowserFrameViewWin::NonClientHitTest(const gfx::Point& point) {
+   // Then see if the point is within any of the window controls.
+   const gfx::Point local_point =
+       ConvertPointToTarget(parent(), caption_button_container_, point);
+-  if (caption_button_container_->HitTestPoint(local_point)) {
++  // Lum: hidden window buttons (Hidden bar mode) take no clicks.
++  if (caption_button_container_->GetVisible() &&
++      caption_button_container_->HitTestPoint(local_point)) {
+     const int hit_test_result =
+         caption_button_container_->NonClientHitTest(local_point);
+     if (hit_test_result != HTNOWHERE) {
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -182,6 +182,7 @@
+ #include "chrome/browser/ui/views/frame/tab_modal_dialog_host.h"
+ #include "chrome/browser/ui/views/frame/tab_strip_region_view.h"
+ #include "chrome/browser/ui/views/frame/top_container_view.h"
++#include "chrome/browser/ui/views/toolbar/lum_tab_strip.h"
+ #include "chrome/browser/ui/views/frame/top_controls_slide_controller.h"
+ #include "chrome/browser/ui/views/frame/vertical_tab_strip_background_blur_backdrop.h"
+ #include "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h"
+@@ -4756,6 +4757,11 @@ int BrowserView::NonClientHitTest(const gfx::Point& point) {
+   // Lum: with no tab strip, the empty parts of Lum's bar drag the window
+   // (HTNOWHERE: the frame then checks the window buttons and falls back to
+   // HTCAPTION, which keeps Aero Snap and double-click to maximize).
++  // While the bar is hidden (Hidden mode) the page under it gets the clicks.
++  LumTabStrip* const lum_tabs = LumTabStrip::FromBrowser(browser());
++  if (lum_tabs && !lum_tabs->bar_visible()) {
++    return HTCLIENT;
++  }
+   if (!(horizontal_tab_strip_region_view_ &&
+         horizontal_tab_strip_region_view_->GetVisible()) &&
+       !(vertical_tab_strip_region_view_ &&
+--- a/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
++++ b/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
+@@ -23,6 +23,7 @@
+ #include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/tabs/organizer/organizer_panel_controller.h"
+ #include "chrome/browser/ui/tabs/organizer/organizer_panel_utils.h"
++#include "chrome/browser/ui/lum_theme.h"
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_state.h"
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/browser/ui/views/animations/common_animation_values.h"
+@@ -1060,7 +1061,11 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
+         top_container_layout, top_container_params, needs_exclusion);
+     top_container_layout.bounds =
+         GetTopContainerBoundsInParent(top_container_local_bounds, params);
+-    params.SetTop(top_container_layout.bounds.bottom());
++    // Lum: in the Hidden and Clear modes the page fills the whole window and
++    // Lum's bar lies over it.
++    if (!lum::BarOverPage()) {
++      params.SetTop(top_container_layout.bounds.bottom());
++    }
+ 
+     // Possibly bump the leading margin of the top container out to cover the
+     // caption buttons, leaving all of the child views in the same absolute
+@@ -1192,7 +1197,11 @@ BrowserViewTabbedLayoutImpl::CalculateProposedLayout(
+         params.InLocalCoordinates(params.visual_client_area), needs_exclusion);
+     top_container_layout.bounds =
+         GetTopContainerBoundsInParent(top_container_local_bounds, params);
+-    params.SetTop(top_container_layout.bounds.bottom());
++    // Lum: in the Hidden and Clear modes the page fills the whole window and
++    // Lum's bar lies over it.
++    if (!lum::BarOverPage()) {
++      params.SetTop(top_container_layout.bounds.bottom());
++    }
+   }
+ 
+   // Lay out infobar container.
+--- a/chrome/browser/ui/views/toolbar/lum_tab_strip.cc
++++ b/chrome/browser/ui/views/toolbar/lum_tab_strip.cc
+@@ -31,6 +31,7 @@
+ #include "chrome/browser/ui/tabs/tab_enums.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/frame/top_container_view.h"
+ #include "chrome/browser/ui/views/location_bar/location_bar_view.h"
+ #include "chrome/browser/ui/views/omnibox/omnibox_view_views.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
+@@ -57,6 +58,8 @@
+ #include "ui/views/animation/animation_builder.h"
+ #include "ui/views/controls/menu/menu_runner.h"
+ #include "cc/paint/paint_filter.h"
++#include "cc/paint/paint_shader.h"
++#include "ui/views/window/non_client_view.h"
+ #include "chrome/browser/ui/view_ids.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/controls/button/label_button.h"
+@@ -580,7 +583,9 @@ class LumTabFill : public views::View {
+   explicit LumTabFill(LumTabStrip* strip) : strip_(strip) {
+     SetCanProcessEventsWithinSubtree(false);
+     PrepareLayer(this);
+-    layer()->SetOpacity(0.0f);
++    // Clear mode: the shade is always there.
++    layer()->SetOpacity(lum::GetBarMode() == lum::BarMode::kClear ? 1.0f
++                                                                  : 0.0f);
+   }
+ 
+   void SetShown(bool shown) {
+@@ -589,10 +594,27 @@ class LumTabFill : public views::View {
+             ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET)
+         .Once()
+         .SetDuration(base::Milliseconds(550))
+-        .SetOpacity(this, shown ? 1.0f : 0.0f, gfx::Tween::EASE_IN_OUT);
++        .SetOpacity(this,
++                    shown || lum::GetBarMode() == lum::BarMode::kClear ? 1.0f
++                                                                       : 0.0f,
++                    gfx::Tween::EASE_IN_OUT);
+   }
+ 
+   void OnPaint(gfx::Canvas* canvas) override {
++    if (lum::GetBarMode() == lum::BarMode::kClear) {
++      // rgba(0,0,0,.7) -> .6 at 30 % -> .34 at 55 % -> .12 at 78 % -> 0.
++      const SkPoint points[2] = {SkPoint::Make(0, 0), SkPoint::Make(0, 84)};
++      const SkColor4f colors[5] = {{0, 0, 0, .7f},
++                                   {0, 0, 0, .6f},
++                                   {0, 0, 0, .34f},
++                                   {0, 0, 0, .12f},
++                                   {0, 0, 0, 0}};
++      const SkScalar positions[5] = {0, .3f, .55f, .78f, 1};
++      cc::PaintFlags shade;
++      shade.setShader(cc::PaintShader::MakeLinearGradient(
++          points, colors, positions, 5, SkTileMode::kClamp));
++      canvas->DrawRect(gfx::RectF(0, 0, width(), height()), shade);
++    }
+     const std::optional<std::pair<float, float>> tab =
+         strip_->ActiveTabEdges(this);
+     if (!tab) {
+@@ -1026,6 +1048,7 @@ class LumOpenTabLine : public views::View, public gfx::AnimationDelegate {
+   LumOpenTabLine() {
+     SetCanProcessEventsWithinSubtree(false);
+     under_ = AddChildView(std::make_unique<LumUnderLine>(&page_color_));
++    PrepareLayer(under_);
+     main_ = AddChildView(std::make_unique<LumLineStroke>(&current_, false));
+     edges_ = AddChildView(std::make_unique<LumLineStroke>(&current_, true));
+     main_->layer()->SetClipRect(gfx::Rect(0, 0, 0, kBarHeight));
+@@ -1071,6 +1094,15 @@ class LumOpenTabLine : public views::View, public gfx::AnimationDelegate {
+ 
+   std::optional<Edges> current() const { return current_; }
+ 
++  void SetBarVisible(bool visible) {
++    views::AnimationBuilder()
++        .SetPreemptionStrategy(
++            ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET)
++        .Once()
++        .SetDuration(base::Milliseconds(250))
++        .SetOpacity(under_, visible ? 1.0f : 0.0f, gfx::Tween::EASE_IN_OUT);
++  }
++
+   void SetPageColor(SkColor color) {
+     if (color != page_color_) {
+       page_color_ = color;
+@@ -1362,6 +1394,13 @@ void LumTabStrip::CreateLine() {
+   if (!browser_view) {
+     return;
+   }
++  if (lum::BarOverPage() && browser_view->top_container()) {
++    views::View* bar = browser_view->top_container();
++    if (!bar->layer()) {
++      PrepareLayer(bar);
++    }
++    browser_view->ReorderChildView(bar, browser_view->children().size());
++  }
+   line_tracker_.SetView(
+       browser_view->AddChildView(std::make_unique<LumOpenTabLine>()));
+   if (parent()) {
+@@ -1379,6 +1418,10 @@ void LumTabStrip::CreateLine() {
+   }
+   UpdateLine(/*animate=*/false);
+   line()->SetShown(shown_);
++  ApplyBarVisibility(/*animate=*/false);
++  if (lum::GetBarMode() == lum::BarMode::kFull) {
++    SetShown(true);
++  }
+   OnActiveContentsChanged();
+ }
+ 
+@@ -1659,7 +1702,16 @@ void LumTabStrip::UpdateHover() {
+   const gfx::Point cursor =
+       display::Screen::Get()->GetCursorScreenPoint();
+   const gfx::Rect bar = parent()->GetBoundsInScreen();
+-  SetShown(bar.Contains(cursor) || adding_);
++  const gfx::Rect window = GetWidget()->GetWindowBoundsInScreen();
++  const int from_top = cursor.y() - bar.y();
++  const bool over_window =
++      cursor.x() >= window.x() && cursor.x() < window.right();
++  bool near = bar.Contains(cursor);
++  if (lum::GetBarMode() == lum::BarMode::kHidden) {
++    near = over_window && from_top >= -6 &&
++           from_top < (shown_ ? 80 : kBarHeight);
++  }
++  SetShown(near || adding_ || lum::GetBarMode() == lum::BarMode::kFull);
+ 
+   // The address stays while the cursor is near it or while it is edited.
+   bool keep_address = !shown_;
+@@ -1679,11 +1731,46 @@ void LumTabStrip::UpdateHover() {
+   SetAddressShown(keep_address);
+ }
+ 
++void LumTabStrip::ApplyBarVisibility(bool animate) {
++  if (lum::GetBarMode() != lum::BarMode::kHidden || !parent() ||
++      !parent()->parent()) {
++    return;
++  }
++  // The top container (the bar) and the window buttons.
++  views::View* bar = parent()->parent();
++  if (!bar->layer()) {
++    PrepareLayer(bar);
++  }
++  bar->SetCanProcessEventsWithinSubtree(shown_);
++  views::AnimationBuilder()
++      .SetPreemptionStrategy(
++          ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET)
++      .Once()
++      .SetDuration(base::Milliseconds(animate ? 250 : 0))
++      .SetOpacity(bar, shown_ ? 1.0f : 0.0f, gfx::Tween::EASE_IN_OUT);
++  if (views::Widget* widget = GetWidget()) {
++    if (views::View* frame = widget->non_client_view()
++                                 ? widget->non_client_view()->frame_view()
++                                 : nullptr) {
++      for (views::View* child : frame->children()) {
++        if (std::string_view(child->GetClassName()) ==
++            "BrowserCaptionButtonContainer") {
++          child->SetVisible(shown_);
++        }
++      }
++    }
++  }
++  if (LumOpenTabLine* line_view = line()) {
++    line_view->SetBarVisible(shown_);
++  }
++}
++
+ void LumTabStrip::SetShown(bool shown) {
+   if (shown == shown_) {
+     return;
+   }
+   shown_ = shown;
++  ApplyBarVisibility(/*animate=*/true);
+   SetCanProcessEventsWithinSubtree(shown_);
+   for (size_t i = 0; i < children().size(); ++i) {
+     AnimateIn(children()[i], shown_, static_cast<int>(i), /*animate=*/true);
+--- a/chrome/browser/ui/views/toolbar/lum_tab_strip.h
++++ b/chrome/browser/ui/views/toolbar/lum_tab_strip.h
+@@ -14,6 +14,7 @@
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/timer/timer.h"
++#include "chrome/browser/ui/lum_theme.h"
+ #include "third_party/skia/include/core/SkColor.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+@@ -57,6 +58,11 @@ class LumTabStrip : public views::View,
+   void LayoutAt(const gfx::Point& origin, int max_width);
+ 
+   bool shown() const { return shown_; }
++  // Whether the bar itself is visible and takes clicks (always, except in the
++  // Hidden mode while the cursor is away from the top edge).
++  bool bar_visible() const {
++    return lum::GetBarMode() != lum::BarMode::kHidden || shown_;
++  }
+ 
+   // The page color under the open tab (docs/lum-ui-spec.md, "Bar colors when
+   // shown") and whether it is light.
+@@ -127,6 +133,8 @@ class LumTabStrip : public views::View,
+   void UpdateLine(bool animate);
+   void UpdateHover();
+   void SetShown(bool shown);
++  // Hidden mode: the whole bar (and the window buttons) fades in and out.
++  void ApplyBarVisibility(bool animate);
+   void SetAddressShown(bool shown);
+ 
+   const raw_ptr<BrowserWindowInterface> browser_;
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -235,7 +235,10 @@ constexpr int kGlicButtonMargin = 5;
+ bool IsPositionInWindowCaptionForView(const views::View* view,
+                                       const gfx::Point& point) {
+   for (const views::View* child : view->children()) {
+-    if (!child->GetVisible() || !child->bounds().Contains(point)) {
++    // Lum: views that take no clicks (Lum's glow and tab fill layers, hidden
++    // tabs) do not block dragging the window.
++    if (!child->GetVisible() || !child->bounds().Contains(point) ||
++        !child->GetCanProcessEventsWithinSubtree()) {
+       continue;
+     }
+     // Recurse into known icon container types to check their children.
+--- a/chrome/browser/ungoogled_flag_choices.h
++++ b/chrome/browser/ungoogled_flag_choices.h
+@@ -139,4 +139,11 @@ const FeatureEntry::Choice kLumWindowButtonsChoices[] = {
+     {"Colored", "lum-window-buttons", "colored"},
+     {"Plain", "lum-window-buttons", "plain"},
+ };
++const FeatureEntry::Choice kLumBarChoices[] = {
++    {flags_ui::kGenericExperimentChoiceDefault, "", ""},
++    {"Hidden", "lum-bar", "hidden"},
++    {"Clear", "lum-bar", "clear"},
++    {"Always visible", "lum-bar", "always"},
++    {"Full", "lum-bar", "full"},
++};
+ #endif  // CHROME_BROWSER_UNGOOGLED_FLAG_CHOICES_H_
+--- a/chrome/browser/ungoogled_flag_entries.h
++++ b/chrome/browser/ungoogled_flag_entries.h
+@@ -162,4 +162,11 @@
+      "Lum window buttons",
+      "Colored (default) or Plain: the same color as the other icons. Lum flag.",
+      kOsDesktop, MULTI_VALUE_TYPE(kLumWindowButtonsChoices)},
++    {"lum-bar",
++     "Lum bar",
++     "Hidden (default): the page fills the window, the bar appears at the top "
++     "edge. Clear: a transparent bar over the page. Always visible: the page "
++     "starts below the bar. Full: like Always visible, tabs always shown. Lum "
++     "flag.",
++     kOsDesktop, MULTI_VALUE_TYPE(kLumBarChoices)},
+ #endif  // CHROME_BROWSER_UNGOOGLED_FLAG_ENTRIES_H_
