@@ -24,3 +24,4 @@ ui/lum-plus-field.patch
 ui/lum-button-feedback.patch
 ui/lum-theme-options.patch
 ui/lum-bar-modes.patch
+ui/lum-settings-button.patch
