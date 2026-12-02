@@ -1,0 +1,40 @@
+Lum: a thin scrollbar on every page (docs/lum-ui-spec.md, "Scrollbar").
+
+10 px, a rounded semi-transparent gray thumb, no arrows (SCROLLBAR_CSS in
+ui-preview/renderer.js). In Blink's built-in stylesheet, so a page's own
+scrollbar styles still win.
+
+--- a/third_party/blink/renderer/core/html/resources/html.css
++++ b/third_party/blink/renderer/core/html/resources/html.css
+@@ -2766,3 +2766,31 @@
+     display: none;
+   }
+ }
++
++/* Lum: a thin (10 px) scrollbar on every page, a rounded semi-transparent gray
++   thumb, no arrows (docs/lum-ui-spec.md, "Scrollbar"). A page's own scrollbar
++   styles win over these. */
++::-webkit-scrollbar {
++  width: 10px;
++  height: 10px;
++  background: transparent;
++}
++::-webkit-scrollbar-track,
++::-webkit-scrollbar-corner {
++  background: transparent;
++}
++::-webkit-scrollbar-thumb {
++  background-color: rgba(128, 128, 128, .42);
++  border-radius: 10px;
++  border: 3px solid transparent;
++  background-clip: content-box;
++  min-height: 40px;
++}
++::-webkit-scrollbar-thumb:hover {
++  background-color: rgba(128, 128, 128, .7);
++}
++::-webkit-scrollbar-button {
++  display: none;
++  width: 0;
++  height: 0;
++}

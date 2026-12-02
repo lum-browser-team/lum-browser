@@ -1,0 +1,46 @@
+Lum: location, notifications, microphone and camera are blocked by default.
+
+Privacy first (as in Lum Preview, which denies permission requests): sites do
+not even ask; a site can still be allowed in the settings.
+
+--- a/components/content_settings/core/browser/content_settings_registry.cc
++++ b/components/content_settings/core/browser/content_settings_registry.cc
+@@ -145,7 +145,10 @@
+            ContentSettingsInfo::INHERIT_IN_INCOGNITO,
+            PermissionSettingsInfo::EXCEPTIONS_ON_SECURE_AND_INSECURE_ORIGINS);
+ 
+-  Register(ContentSettingsType::GEOLOCATION, "geolocation", CONTENT_SETTING_ASK,
++  // Lum: location, notifications, microphone and camera are blocked by
++  // default (privacy first); a site can still be allowed in the settings.
++  Register(ContentSettingsType::GEOLOCATION, "geolocation",
++           CONTENT_SETTING_BLOCK,
+            WebsiteSettingsInfo::UNSYNCABLE, /*allowlisted_primary_schemes=*/{},
+            /*valid_settings=*/
+            {CONTENT_SETTING_ALLOW, CONTENT_SETTING_BLOCK, CONTENT_SETTING_ASK},
+@@ -156,7 +159,7 @@
+            PermissionSettingsInfo::EXCEPTIONS_ON_SECURE_ORIGINS_ONLY);
+ 
+   Register(ContentSettingsType::NOTIFICATIONS, "notifications",
+-           CONTENT_SETTING_ASK, WebsiteSettingsInfo::UNSYNCABLE,
++           CONTENT_SETTING_BLOCK, WebsiteSettingsInfo::UNSYNCABLE,
+            /*allowlisted_primary_schemes=*/{},
+            /*valid_settings=*/
+            {CONTENT_SETTING_ALLOW, CONTENT_SETTING_BLOCK, CONTENT_SETTING_ASK},
+@@ -170,7 +173,7 @@
+ 
+   Register(
+       ContentSettingsType::MEDIASTREAM_MIC, "media-stream-mic",
+-      CONTENT_SETTING_ASK, WebsiteSettingsInfo::UNSYNCABLE,
++      CONTENT_SETTING_BLOCK, WebsiteSettingsInfo::UNSYNCABLE,
+       /*allowlisted_primary_schemes=*/{kChromeUIScheme, kChromeDevToolsScheme},
+       /*valid_settings=*/
+       {CONTENT_SETTING_ALLOW, CONTENT_SETTING_BLOCK, CONTENT_SETTING_ASK},
+@@ -183,7 +186,7 @@
+ 
+   Register(
+       ContentSettingsType::MEDIASTREAM_CAMERA, "media-stream-camera",
+-      CONTENT_SETTING_ASK, WebsiteSettingsInfo::UNSYNCABLE,
++      CONTENT_SETTING_BLOCK, WebsiteSettingsInfo::UNSYNCABLE,
+       /*allowlisted_primary_schemes=*/{kChromeUIScheme, kChromeDevToolsScheme},
+       /*valid_settings=*/
+       {CONTENT_SETTING_ALLOW, CONTENT_SETTING_BLOCK, CONTENT_SETTING_ASK},

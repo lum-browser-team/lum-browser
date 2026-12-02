@@ -1,0 +1,1964 @@
+Lum: Lum's bar brought to Lum Preview parity (found side by side).
+
+- Hidden mode: the bar stays shown while the address is edited, a tab menu,
+  the settings or the QR dialog is open; fades in 0.45 s.
+- Loading: a 2 px progress bar at the top of the window, the tab icon pulses;
+  a moon icon on the start page, a globe for pages without a favicon.
+- "Couldn't open the page" / the address / "Try again" in the theme color
+  over Chromium's error page.
+- Lum's own tab menu (icons, "Ctrl+W" hint), QR dialog (dimmed, blurred
+  window, white code square, Copy link / Done) and "Link copied" toast.
+- Clear mode: a web page scrolled to the very top docks below the bar (from
+  the compositor's frame metadata, no script in the page); scrolled down it
+  runs under the bar with an 84 px shade; no shade or fill on Lum's pages;
+  the open tab stays transparent inside; the address field is transparent.
+- The page color is sampled again when the page scrolls and every 4 s while
+  the window is active.
+- The plus field slides in, the bar buttons flash on click, reduced motion
+  (Windows "Animation effects" off) is honored, the settings panel labels
+  are all Polish or all English, open start pages take a new theme at once.
+
+--- a/chrome/browser/ui/views/toolbar/lum_tab_strip.cc
++++ b/chrome/browser/ui/views/toolbar/lum_tab_strip.cc
+@@ -12,7 +12,31 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "base/json/string_escape.h"
++#include "base/scoped_observation.h"
++#include "ui/gfx/animation/animation.h"
++#include "ui/gfx/scoped_animation_duration_scale_mode.h"
++#include "base/i18n/case_conversion.h"
++#include "base/timer/timer.h"
++#include "cc/trees/render_frame_metadata.h"
++#include "chrome/browser/ui/views/toolbar/lum_dock.h"
++#include "content/browser/renderer_host/render_widget_host_impl.h"
++#include "content/public/browser/render_frame_metadata_provider.h"
++#include "content/public/browser/render_widget_host.h"
++#include "content/public/browser/render_widget_host_observer.h"
++#include "content/public/browser/web_contents_user_data.h"
++#include "ui/base/class_properties.h"
++#include "components/qr_code_generator/qr_code_generator.h"
++#include "ui/base/clipboard/scoped_clipboard_writer.h"
++#include "ui/views/view_observer.h"
++#include "ui/views/view_utils.h"
+ #include "base/no_destructor.h"
++#include "chrome/common/chrome_isolated_world_ids.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/reload_type.h"
++#include "content/public/browser/render_frame_host.h"
++#include "components/favicon/content/content_favicon_driver.h"
++#include "ui/gfx/animation/throb_animation.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/time/time.h"
+ #include "chrome/app/chrome_command_ids.h"
+@@ -36,7 +60,6 @@
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/navigator/browser_navigator.h"
+ #include "chrome/browser/ui/navigator/browser_navigator_params.h"
+-#include "chrome/browser/ui/qrcode_generator/qrcode_generator_bubble_controller.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/tab_ui_helper.h"
+ #include "chrome/browser/ui/tabs/tab_enums.h"
+@@ -65,9 +88,8 @@
+ #include "ui/gfx/animation/animation_delegate.h"
+ #include "ui/gfx/animation/linear_animation.h"
+ #include "ui/gfx/text_utils.h"
+-#include "ui/menus/simple_menu_model.h"
++#include "ui/gfx/scoped_canvas.h"
+ #include "ui/views/animation/animation_builder.h"
+-#include "ui/views/controls/menu/menu_runner.h"
+ #include "cc/paint/paint_filter.h"
+ #include "cc/paint/paint_shader.h"
+ #include "ui/views/window/non_client_view.h"
+@@ -112,7 +134,6 @@
+   return g_browser_process->GetApplicationLocale().starts_with("pl") ? pl : en;
+ }
+ 
+-enum LumTabMenuCommand { kCopyLink = 1, kShowQrCode, kCloseTab };
+ 
+ const gfx::FontList& TabFont() {
+   static const base::NoDestructor<gfx::FontList> font(
+@@ -172,36 +193,89 @@
+       .SetTransform(view, transform, gfx::Tween::FAST_OUT_SLOW_IN);
+ }
+ 
++// The tab icon when the page has none (renderer.js ICON_MOON / ICON_GLOBE):
++// the moon on Lum's start page, a globe elsewhere. 14 px in the 15 px slot.
++enum class LumTabIcon { kFavicon, kMoon, kGlobe };
++
++void PaintLumTabIcon(gfx::Canvas* canvas,
++                     LumTabIcon icon,
++                     const gfx::Rect& slot,
++                     SkColor color) {
++  constexpr float kSize = 14.0f;
++  const float x0 = slot.x() + (slot.width() - kSize) / 2;
++  const float y0 = slot.y() + (slot.height() - kSize) / 2;
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  flags.setColor(color);
++  if (icon == LumTabIcon::kMoon) {
++    // "M52.34 0.5 A60 60 0 1 0 119.5 67.67 A48 48 0 1 1 52.34 0.5 Z", 120 box.
++    const float k = kSize / 120.0f;
++    auto p = [&](float x, float y) { return SkPoint::Make(x0 + x * k, y0 + y * k); };
++    SkPathBuilder moon;
++    moon.moveTo(p(52.34f, 0.5f));
++    moon.arcTo({60 * k, 60 * k}, 0, SkPathBuilder::kLarge_ArcSize,
++               SkPathDirection::kCCW, p(119.5f, 67.67f));
++    moon.arcTo({48 * k, 48 * k}, 0, SkPathBuilder::kLarge_ArcSize,
++               SkPathDirection::kCW, p(52.34f, 0.5f));
++    moon.close();
++    canvas->DrawPath(moon.detach(), flags);
++    return;
++  }
++  // Globe: circle r8 + equator + two meridians, 1.6 stroke, 24 box.
++  const float k = kSize / 24.0f;
++  auto p = [&](float x, float y) { return SkPoint::Make(x0 + x * k, y0 + y * k); };
++  SkPathBuilder globe;
++  globe.addCircle(p(12, 12), 8 * k);
++  globe.moveTo(p(4, 12));
++  globe.lineTo(p(20, 12));
++  globe.moveTo(p(12, 4));
++  globe.cubicTo(p(14.5f, 6.6f), p(14.5f, 17.4f), p(12, 20));
++  globe.moveTo(p(12, 4));
++  globe.cubicTo(p(9.5f, 6.6f), p(9.5f, 17.4f), p(12, 20));
++  flags.setStyle(cc::PaintFlags::kStroke_Style);
++  flags.setStrokeWidth(1.6f * k);
++  flags.setStrokeCap(cc::PaintFlags::kRound_Cap);
++  canvas->DrawPath(globe.detach(), flags);
++}
++
++}  // namespace
++
++// Lum's tab menu (right click on a tab); defined below.
++void ShowLumTabMenu(LumTabStrip* strip,
++                    int index,
++                    const gfx::Point& screen_point,
++                    views::Widget* parent);
++
++namespace {
++
+ // One tab: favicon + title, no background or border; the close cross shows on
+ // hover. Left click opens it, middle click or the cross closes it.
+-class LumTab : public views::View, public ui::SimpleMenuModel::Delegate {
++class LumTab : public views::View, public gfx::AnimationDelegate {
+   METADATA_HEADER(LumTab, views::View)
+ 
+  public:
+-  // ui::SimpleMenuModel::Delegate:
+-  bool IsCommandIdEnabled(int command_id) const override {
+-    switch (command_id) {
+-      case kCopyLink:
+-        return strip_->CanCopyLink(index_);
+-      case kShowQrCode:
+-        return strip_->CanShowQrCode(index_);
+-      default:
+-        return true;
+-    }
+-  }
+-
+-  void ExecuteCommand(int command_id, int event_flags) override {
+-    switch (command_id) {
+-      case kCopyLink:
+-        strip_->CopyLink(index_);
+-        break;
+-      case kShowQrCode:
+-        strip_->ShowQrCode(index_);
+-        break;
+-      case kCloseTab:
+-        strip_->CloseTab(index_);
+-        break;
+-    }
++  // gfx::AnimationDelegate: the icon pulses while the page loads.
++  void AnimationProgressed(const gfx::Animation* animation) override {
++    SchedulePaint();
++  }
++
++  void SetLoading(bool loading, LumTabIcon icon) {
++    icon_ = icon;
++    if (loading == loading_) {
++      return;
++    }
++    loading_ = loading;
++    if (loading_) {
++      // .tab.loading .fav: pulse 1 s, opacity down to .35 halfway.
++      throb_.SetThrobDuration(base::Milliseconds(500));
++      // No pulsing with reduced motion.
++      if (!gfx::Animation::PrefersReducedMotion()) {
++        throb_.StartThrobbing(-1);
++      }
++    } else {
++      throb_.Reset();
++    }
++    SchedulePaint();
+   }
+ 
+   explicit LumTab(LumTabStrip* strip) : strip_(strip) { PrepareLayer(this); }
+@@ -221,8 +295,11 @@
+ 
+   // views::View:
+   void OnPaint(gfx::Canvas* canvas) override {
+-    const SkColor color = active_ ? (strip_->page_light() ? kInkOnLight
+-                                                          : lum::BarText())
++    // Clear mode: the open tab has no page color inside, so its text keeps
++    // the bar color.
++    const bool on_page = strip_->page_light() &&
++                         lum::GetBarMode() != lum::BarMode::kClear;
++    const SkColor color = active_ ? (on_page ? kInkOnLight : lum::BarText())
+                                   : (hovered_ ? lum::BarText() : lum::BarDim());
+     const bool close_visible = hovered_;
+     const gfx::Rect close = CloseRect();
+@@ -251,12 +328,25 @@
+       canvas->DrawPath(path, outline);
+     }
+ 
+-    if (!(dense_ && close_visible) && !favicon_.IsEmpty()) {
++    if (!(dense_ && close_visible) &&
++        (icon_ != LumTabIcon::kFavicon || !favicon_.IsEmpty())) {
+       const int x = dense_ ? (width() - kIconSize) / 2 : kTabPaddingLeft;
+-      const gfx::ImageSkia image = favicon_.Rasterize(GetColorProvider());
+-      canvas->DrawImageInt(image, 0, 0, image.width(), image.height(), x,
+-                           (height() - kIconSize) / 2, kIconSize, kIconSize,
+-                           true);
++      const gfx::Rect slot(x, (height() - kIconSize) / 2, kIconSize, kIconSize);
++      gfx::ScopedCanvas scoped(canvas);
++      if (loading_) {
++        canvas->SaveLayerAlpha(static_cast<uint8_t>(
++            255 * (1.0 - 0.65 * throb_.GetCurrentValue())));
++      }
++      if (icon_ == LumTabIcon::kFavicon) {
++        const gfx::ImageSkia image = favicon_.Rasterize(GetColorProvider());
++        canvas->DrawImageInt(image, 0, 0, image.width(), image.height(),
++                             slot.x(), slot.y(), kIconSize, kIconSize, true);
++      } else {
++        PaintLumTabIcon(canvas, icon_, slot, color);
++      }
++      if (loading_) {
++        canvas->Restore();
++      }
+     }
+     if (!dense_) {
+       const int title_x = kTabPaddingLeft + kIconSize + kTabInnerGap;
+@@ -355,18 +445,11 @@
+ 
+  private:
+   void ShowMenu(const ui::MouseEvent& event) {
+-    menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
+-    menu_model_->AddItem(kCopyLink, LumText(u"Kopiuj link", u"Copy link"));
+-    menu_model_->AddItem(kShowQrCode,
+-                         LumText(u"Pokaż kod QR", u"Show QR code"));
+-    menu_model_->AddItem(kCloseTab, LumText(u"Zamknij kartę", u"Close tab"));
+-    menu_runner_ = std::make_unique<views::MenuRunner>(
+-        menu_model_.get(), views::MenuRunner::CONTEXT_MENU);
++    // Under the cursor, 6 px lower (openTabMenu() in renderer.js).
+     gfx::Point point = event.location();
++    point.Offset(0, 6);
+     views::View::ConvertPointToScreen(this, &point);
+-    menu_runner_->RunMenuAt(GetWidget(), nullptr, gfx::Rect(point, gfx::Size()),
+-                            views::MenuAnchorPosition::kTopLeft,
+-                            ui::mojom::MenuSourceType::kMouse);
++    ShowLumTabMenu(strip_, index_, point, GetWidget());
+   }
+ 
+   gfx::Rect CloseRect() const {
+@@ -386,8 +469,9 @@
+   bool dense_ = false;
+   bool hovered_ = false;
+   bool close_hovered_ = false;
+-  std::unique_ptr<ui::SimpleMenuModel> menu_model_;
+-  std::unique_ptr<views::MenuRunner> menu_runner_;
++  bool loading_ = false;
++  LumTabIcon icon_ = LumTabIcon::kFavicon;
++  gfx::ThrobAnimation throb_{this};
+ };
+ 
+ BEGIN_METADATA(LumTab)
+@@ -680,9 +764,7 @@
+   explicit LumTabFill(LumTabStrip* strip) : strip_(strip) {
+     SetCanProcessEventsWithinSubtree(false);
+     PrepareLayer(this);
+-    // Clear mode: the shade is always there.
+-    layer()->SetOpacity(lum::GetBarMode() == lum::BarMode::kClear ? 1.0f
+-                                                                  : 0.0f);
++    layer()->SetOpacity(0.0f);
+   }
+ 
+   void SetShown(bool shown) {
+@@ -691,27 +773,14 @@
+             ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET)
+         .Once()
+         .SetDuration(base::Milliseconds(550))
++        // Clear mode: the open tab stays transparent inside (#tabFill).
+         .SetOpacity(this,
+-                    shown || lum::GetBarMode() == lum::BarMode::kClear ? 1.0f
++                    shown && lum::GetBarMode() != lum::BarMode::kClear ? 1.0f
+                                                                        : 0.0f,
+                     gfx::Tween::EASE_IN_OUT);
+   }
+ 
+   void OnPaint(gfx::Canvas* canvas) override {
+-    if (lum::GetBarMode() == lum::BarMode::kClear) {
+-      // rgba(0,0,0,.7) -> .6 at 30 % -> .34 at 55 % -> .12 at 78 % -> 0.
+-      const SkPoint points[2] = {SkPoint::Make(0, 0), SkPoint::Make(0, 84)};
+-      const SkColor4f colors[5] = {{0, 0, 0, .7f},
+-                                   {0, 0, 0, .6f},
+-                                   {0, 0, 0, .34f},
+-                                   {0, 0, 0, .12f},
+-                                   {0, 0, 0, 0}};
+-      const SkScalar positions[5] = {0, .3f, .55f, .78f, 1};
+-      cc::PaintFlags shade;
+-      shade.setShader(cc::PaintShader::MakeLinearGradient(
+-          points, colors, positions, 5, SkTileMode::kClamp));
+-      canvas->DrawRect(gfx::RectF(0, 0, width(), height()), shade);
+-    }
+     const std::optional<std::pair<float, float>> tab =
+         strip_->ActiveTabEdges(this);
+     if (!tab) {
+@@ -734,16 +803,102 @@
+ // Lum: tells the tab strip when the open tab's page finished loading.
+ class LumPageWatcher : public content::WebContentsObserver {
+  public:
+-  LumPageWatcher(content::WebContents* contents, base::RepeatingClosure stopped)
+-      : content::WebContentsObserver(contents), stopped_(std::move(stopped)) {}
+-
++  LumPageWatcher(content::WebContents* contents,
++                 base::RepeatingClosure stopped,
++                 base::RepeatingClosure started,
++                 base::RepeatingClosure error_page)
++      : content::WebContentsObserver(contents),
++        stopped_(std::move(stopped)),
++        started_(std::move(started)),
++        error_page_(std::move(error_page)) {}
++
++  void DidStartLoading() override { started_.Run(); }
+   void DidStopLoading() override { stopped_.Run(); }
++  void DOMContentLoaded(content::RenderFrameHost* frame) override {
++    if (frame->IsInPrimaryMainFrame() && frame->IsErrorDocument()) {
++      error_page_.Run();
++    }
++  }
+ 
+  private:
+   base::RepeatingClosure stopped_;
++  base::RepeatingClosure started_;
++  base::RepeatingClosure error_page_;
+ };
+ 
+ namespace {
++
++// "Couldn't open the page" (docs/lum-ui-spec.md, "Other"; .err in Lum
++// Preview): the message, the address, the error and "Try again", in the theme
++// color, over Chromium's error page. Runs in an isolated world, so the page
++// cannot touch it; idempotent, so a theme change only recolors it.
++constexpr char kLumErrorPageJs[] = R"JS((() => {
++  const d = document;
++  const build = () => {
++    let e = d.getElementById('lum-err');
++    let st = d.getElementById('lum-err-style');
++    if (!e) {
++      e = d.createElement('div');
++      e.id = 'lum-err';
++      e.innerHTML = '<div class="i"><div class="t"></div><div class="u"></div>' +
++          '<div class="d"></div><button type="button" class="b"></button></div>';
++      st = d.createElement('style');
++      st.id = 'lum-err-style';
++      e.querySelector('.b').addEventListener('click', () => {
++        location.href = $4;
++      });
++      (d.body || d.documentElement).append(st, e);
++    }
++    st.textContent =
++        'html,body{background:$1!important}' +
++        '#lum-err{position:fixed;inset:0;z-index:2147483647;display:flex;' +
++        'align-items:center;justify-content:center;background:$1;color:$2;' +
++        'font-family:"Segoe UI Variable","Segoe UI",system-ui,sans-serif}' +
++        '#lum-err .i{width:min(560px,90vw);display:flex;flex-direction:column;gap:12px}' +
++        '#lum-err .t{font-weight:300;font-size:26px;line-height:1.3}' +
++        '#lum-err .u{font-size:14px;line-height:1.4;opacity:.75;word-break:break-all;user-select:text}' +
++        '#lum-err .d{font-size:12px;line-height:1.4;opacity:.55}' +
++        '#lum-err .b{align-self:flex-start;margin-top:8px;font-weight:500;' +
++        'font-size:13px;line-height:1;font-family:inherit;color:inherit;background:transparent;' +
++        'border:1px solid currentColor;border-radius:$6;padding:10px 14px;' +
++        'opacity:.8;cursor:default;transition:opacity .3s,transform .35s cubic-bezier(.34,1.8,.64,1)}' +
++        '#lum-err .b:hover{opacity:1}#lum-err .b:active{transform:scale(.96)}';
++    e.querySelector('.t').textContent = $3;
++    e.querySelector('.u').textContent = $4;
++    e.querySelector('.b').textContent = $5;
++    const code = d.querySelector('.error-code');
++    e.querySelector('.d').textContent = code ? code.textContent.trim() : '';
++  };
++  if (d.readyState === 'loading') {
++    d.addEventListener('DOMContentLoaded', () => setTimeout(build, 0));
++  } else {
++    setTimeout(build, 0);
++  }
++})();)JS";
++
++void LumStyleErrorPage(content::WebContents* contents) {
++  content::RenderFrameHost* frame =
++      contents ? contents->GetPrimaryMainFrame() : nullptr;
++  if (!frame || !frame->IsErrorDocument() || !frame->IsRenderFrameLive()) {
++    return;
++  }
++  const SkColor bg = lum::ThemeColor();
++  const bool pl = g_browser_process->GetApplicationLocale().starts_with("pl");
++  const std::vector<std::string> args = {
++      base::StringPrintf("#%02X%02X%02X", SkColorGetR(bg), SkColorGetG(bg),
++                         SkColorGetB(bg)),
++      lum::ThemeIsLight() ? "#1C1C1C" : "#ECECEC",
++      base::GetQuotedJSONString(pl ? "Nie udało się otworzyć strony"
++                                   : "Couldn't open the page"),
++      base::GetQuotedJSONString(contents->GetVisibleURL().spec()),
++      base::GetQuotedJSONString(pl ? "Spróbuj ponownie" : "Try again"),
++      lum::SquareStyle() ? "0" : "8px",
++  };
++  frame->ExecuteJavaScriptInIsolatedWorld(
++      base::UTF8ToUTF16(
++          base::ReplaceStringPlaceholders(kLumErrorPageJs, args, nullptr)),
++      base::NullCallback(), ISOLATED_WORLD_ID_CHROME_INTERNAL);
++}
+ 
+ constexpr char kLumSearchUrl[] = "https://www.google.com/search?q=";
+ 
+@@ -978,6 +1133,19 @@
+         .SetOpacity(this, button ? 1.0f : 0.0f, gfx::Tween::EASE_IN_OUT);
+   }
+ 
++  // A click: the icon flashes for a moment (.btn.pressed svg, drop-shadow
++  // 0 0 4px var(--flash)).
++  void Flash(views::LabelButton* button) {
++    target_ = button;
++    flash_ = true;
++    layer()->GetAnimator()->StopAnimating();
++    layer()->SetOpacity(1.0f);
++    SchedulePaint();
++    flash_timer_.Start(FROM_HERE, base::Milliseconds(140),
++                       base::BindOnce(&LumButtonGlow::EndFlash,
++                                      base::Unretained(this)));
++  }
++
+   void OnPaint(gfx::Canvas* canvas) override {
+     if (!target_ || !parent()) {
+       return;
+@@ -988,17 +1156,33 @@
+       return;
+     }
+     const gfx::Rect button = target_->bounds();
++    const int x = button.x() + (button.width() - image.width()) / 2;
++    const int y = button.y() + (button.height() - image.height()) / 2;
+     cc::PaintFlags flags;
+     flags.setImageFilter(sk_make_sp<cc::BlurPaintFilter>(
+         1.5f, 1.5f, SkTileMode::kDecal, nullptr));
+-    canvas->DrawImageInt(image,
+-                         button.x() + (button.width() - image.width()) / 2,
+-                         button.y() + (button.height() - image.height()) / 2,
+-                         flags);
++    canvas->DrawImageInt(image, x, y, flags);
++    if (flash_) {
++      cc::PaintFlags wide;
++      wide.setImageFilter(sk_make_sp<cc::BlurPaintFilter>(
++          2.0f, 2.0f, SkTileMode::kDecal, nullptr));
++      canvas->DrawImageInt(image, x, y, wide);
++      canvas->DrawImageInt(image, x, y, wide);
++    }
+   }
+ 
+  private:
++  void EndFlash() {
++    flash_ = false;
++    SchedulePaint();
++    if (!target_ || !target_->IsMouseHovered()) {
++      SetTarget(nullptr);
++    }
++  }
++
+   raw_ptr<views::LabelButton> target_ = nullptr;
++  bool flash_ = false;
++  base::OneShotTimer flash_timer_;
+ };
+ 
+ BEGIN_METADATA(LumButtonGlow)
+@@ -1044,6 +1228,7 @@
+       case ui::EventType::kMousePressed:
+         if (event->IsOnlyLeftMouseButton()) {
+           LumPress(button, true, 0.8f);
++          glow_->Flash(button);
+         }
+         break;
+       case ui::EventType::kMouseReleased:
+@@ -1094,18 +1279,28 @@
+ struct ThemeSwatch {
+   const char* id;
+   const char16_t* name;
++  const char16_t* name_pl;
+   SkColor color;
+ };
+ constexpr ThemeSwatch kSwatches[] = {
+-    {"black", u"Black", SkColorSetRGB(0x00, 0x00, 0x00)},
+-    {"graphite", u"Graphite", SkColorSetRGB(0x1C, 0x1D, 0x20)},
+-    {"gray", u"Gray", SkColorSetRGB(0x3A, 0x3B, 0x40)},
+-    {"silver", u"Light gray", SkColorSetRGB(0xDF, 0xE0, 0xE3)},
+-    {"white", u"White", SkColorSetRGB(0xFA, 0xFA, 0xFA)},
+-    {"mint", u"Mint", SkColorSetRGB(0xCF, 0xEB, 0xDD)},
+-    {"sky", u"Sky", SkColorSetRGB(0xCF, 0xE3, 0xF3)},
+-    {"lavender", u"Lavender", SkColorSetRGB(0xDC, 0xD3, 0xF2)},
+-    {"rose", u"Rose", SkColorSetRGB(0xF3, 0xD3, 0xDE)},
++    {"black", u"Black", u"Czarny",
++     SkColorSetRGB(0x00, 0x00, 0x00)},
++    {"graphite", u"Graphite", u"Grafitowy",
++     SkColorSetRGB(0x1C, 0x1D, 0x20)},
++    {"gray", u"Gray", u"Szary",
++     SkColorSetRGB(0x3A, 0x3B, 0x40)},
++    {"silver", u"Light gray", u"Jasnoszary",
++     SkColorSetRGB(0xDF, 0xE0, 0xE3)},
++    {"white", u"White", u"Bia\u0142y",
++     SkColorSetRGB(0xFA, 0xFA, 0xFA)},
++    {"mint", u"Mint", u"Mi\u0119towy",
++     SkColorSetRGB(0xCF, 0xEB, 0xDD)},
++    {"sky", u"Sky", u"B\u0142\u0119kitny",
++     SkColorSetRGB(0xCF, 0xE3, 0xF3)},
++    {"lavender", u"Lavender", u"Lawendowy",
++     SkColorSetRGB(0xDC, 0xD3, 0xF2)},
++    {"rose", u"Rose", u"R\u00f3\u017cowy",
++     SkColorSetRGB(0xF3, 0xD3, 0xDE)},
+ };
+ 
+ std::string CurrentTheme() {
+@@ -1255,13 +1450,14 @@
+     std::u16string theme_name;
+     for (const ThemeSwatch& swatch : kSwatches) {
+       if (CurrentTheme() == swatch.id) {
+-        theme_name = swatch.name;
++        theme_name = LumText(swatch.name_pl, swatch.name);
+       }
+     }
+     if (theme_name.empty()) {
+-      theme_name = u"Custom";
+-    }
+-    title(u"THEME \u00b7 " + base::ToUpperASCII(theme_name));
++      theme_name = LumText(u"W\u0142asny", u"Custom");
++    }
++    title(LumText(u"MOTYW", u"THEME") + u" \u00b7 " +
++          base::i18n::ToUpper(theme_name));
+     for (int i = 0; i < 10; ++i) {
+       const int row = i / 5, col = i % 5;
+       const int x = kPad + col * (kInner - 32) / 4;
+@@ -1363,10 +1559,12 @@
+       y += 4 + rows * 36;
+     };
+     seg(LumText(u"STYL", u"STYLE"),
+-        {{"round", u"Round"}, {"square", u"Square"}}, "lum.style",
++        {{"round", LumText(u"Okr\u0105g\u0142y", u"Round")},
++         {"square", LumText(u"Kwadratowy", u"Square")}}, "lum.style",
+         lum::SquareStyle() ? "square" : "round", false);
+     seg(LumText(u"PRZYCISKI OKNA", u"WINDOW BUTTONS"),
+-        {{"color", u"Colored"}, {"plain", u"Plain"}}, "lum.window_buttons",
++        {{"color", LumText(u"Kolorowe", u"Colored")},
++         {"plain", LumText(u"Zwyk\u0142e", u"Plain")}}, "lum.window_buttons",
+         lum::PlainWindowButtons() ? "plain" : "color", false);
+     std::string bar = "hidden";
+     switch (lum::GetBarMode()) {
+@@ -1383,10 +1581,10 @@
+         break;
+     }
+     seg(LumText(u"PASEK", u"BAR"),
+-        {{"hidden", u"Hidden"},
+-         {"clear", u"Clear"},
+-         {"always", u"Always"},
+-         {"full", u"Full"}},
++        {{"hidden", LumText(u"Ukryty", u"Hidden")},
++         {"clear", LumText(u"Przezroczysty", u"Clear")},
++         {"always", LumText(u"Zawsze", u"Always")},
++         {"full", LumText(u"Pe\u0142ny", u"Full")}},
+         "lum.bar", bar, true);
+     height_ = y + kPad;
+     PreferredSizeChanged();
+@@ -1468,6 +1666,853 @@
+ 
+ BEGIN_METADATA(LumSettingsPanel)
+ END_METADATA
++
++namespace {
++
++// --panel-line in ui-preview/style.css.
++SkColor PanelLine() {
++  return lum::ThemeIsLight() ? SkColorSetARGB(0x1A, 0, 0, 0)
++                             : SkColorSetARGB(0x1A, 0xFF, 0xFF, 0xFF);
++}
++
++const gfx::FontList& LumUiFont(int size, gfx::Font::Weight weight) {
++  static const base::NoDestructor<std::vector<std::string>> families(
++      std::vector<std::string>{"Segoe UI Variable", "Segoe UI"});
++  static base::NoDestructor<std::map<std::pair<int, int>, gfx::FontList>>
++      fonts;
++  const auto key = std::make_pair(size, static_cast<int>(weight));
++  auto it = fonts->find(key);
++  if (it == fonts->end()) {
++    it = fonts
++             ->emplace(key, gfx::FontList(*families, gfx::Font::NORMAL, size,
++                                          weight))
++             .first;
++  }
++  return it->second;
++}
++
++// The view of type `T` that Lum added to `browser`'s BrowserView, if any.
++template <typename T>
++T* FindLumOverlay(BrowserWindowInterface* browser) {
++  BrowserView* browser_view = BrowserView::GetBrowserViewForBrowser(browser);
++  if (!browser_view) {
++    return nullptr;
++  }
++  for (views::View* child : browser_view->children()) {
++    if (T* found = views::AsViewClass<T>(child)) {
++      return found;
++    }
++  }
++  return nullptr;
++}
++
++void StackOnTop(views::View* view) {
++  if (view->parent()) {
++    view->parent()->ReorderChildView(view, view->parent()->children().size());
++  }
++  if (view->layer() && view->layer()->parent()) {
++    view->layer()->parent()->StackAtTop(view->layer());
++  }
++}
++
++enum class LumMenuIcon { kCopy, kQr, kClose };
++
++// The tab menu icons (ui-preview/index.html #ctx): 15 px from a 24 px
++// viewBox, stroke 1.6, round caps and joins.
++void PaintMenuIcon(gfx::Canvas* canvas,
++                   const gfx::PointF& origin,
++                   LumMenuIcon icon,
++                   SkColor ink) {
++  const float s = 15.0f / 24.0f;
++  const auto P = [&](float x, float y) {
++    return SkPoint::Make(origin.x() + x * s, origin.y() + y * s);
++  };
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  flags.setStyle(cc::PaintFlags::kStroke_Style);
++  flags.setStrokeWidth(1.6f * s);
++  flags.setStrokeCap(cc::PaintFlags::kRound_Cap);
++  flags.setStrokeJoin(cc::PaintFlags::kRound_Join);
++  flags.setColor(ink);
++  const auto rect = [&](float x, float y, float w, float h, float r) {
++    canvas->DrawRoundRect(
++        gfx::RectF(origin.x() + x * s, origin.y() + y * s, w * s, h * s),
++        r * s, flags);
++  };
++  SkPathBuilder p;
++  switch (icon) {
++    case LumMenuIcon::kCopy: {
++      rect(8, 8, 11, 11, 2.5f);
++      // M16 8V6.5A2.5 2.5 0 0 0 13.5 4h-7A2.5 2.5 0 0 0 4 6.5v7
++      // A2.5 2.5 0 0 0 6.5 16H8
++      const SkVector r = {2.5f * s, 2.5f * s};
++      p.moveTo(P(16, 8));
++      p.lineTo(P(16, 6.5f));
++      p.arcTo(r, 0, SkPathBuilder::kSmall_ArcSize, SkPathDirection::kCCW,
++              P(13.5f, 4));
++      p.lineTo(P(6.5f, 4));
++      p.arcTo(r, 0, SkPathBuilder::kSmall_ArcSize, SkPathDirection::kCCW,
++              P(4, 6.5f));
++      p.lineTo(P(4, 13.5f));
++      p.arcTo(r, 0, SkPathBuilder::kSmall_ArcSize, SkPathDirection::kCCW,
++              P(6.5f, 16));
++      p.lineTo(P(8, 16));
++      break;
++    }
++    case LumMenuIcon::kQr:
++      rect(4, 4, 6, 6, 1);
++      rect(14, 4, 6, 6, 1);
++      rect(4, 14, 6, 6, 1);
++      // M14 14h2v2h-2z M18 18h2v2h-2z M14 18h2 M18 14h2
++      p.moveTo(P(14, 14));
++      p.lineTo(P(16, 14));
++      p.lineTo(P(16, 16));
++      p.lineTo(P(14, 16));
++      p.close();
++      p.moveTo(P(18, 18));
++      p.lineTo(P(20, 18));
++      p.lineTo(P(20, 20));
++      p.lineTo(P(18, 20));
++      p.close();
++      p.moveTo(P(14, 18));
++      p.lineTo(P(16, 18));
++      p.moveTo(P(18, 14));
++      p.lineTo(P(20, 14));
++      break;
++    case LumMenuIcon::kClose:
++      p.moveTo(P(7, 7));
++      p.lineTo(P(17, 17));
++      p.moveTo(P(17, 7));
++      p.lineTo(P(7, 17));
++      break;
++  }
++  canvas->DrawPath(p.detach(), flags);
++}
++
++// Lum's tab menu (Lum Preview .ctx): at least 168 px wide, 5 px padding,
++// 30 px rows with a 15 px icon, the text and an optional key hint.
++class LumTabMenu : public views::View {
++  METADATA_HEADER(LumTabMenu, views::View)
++
++ public:
++  struct Item {
++    LumMenuIcon icon;
++    std::u16string text;
++    std::u16string key;
++    bool enabled;
++    base::OnceClosure action;
++  };
++
++  explicit LumTabMenu(std::vector<Item> items) : items_(std::move(items)) {
++    int width = 168;
++    for (const Item& item : items_) {
++      int w = kPad * 2 + kRowPad * 2 + 15 + kGap +
++              gfx::GetStringWidth(item.text, TextFont());
++      if (!item.key.empty()) {
++        w += 24 + gfx::GetStringWidth(item.key, KeyFont());
++      }
++      width = std::max(width, w);
++    }
++    SetPreferredSize(gfx::Size(
++        width, kPad * 2 + kRowHeight * static_cast<int>(items_.size())));
++    PrepareLayer(this);
++  }
++
++  void OnPaint(gfx::Canvas* canvas) override {
++    const SkColor ink = PanelInk();
++    for (size_t i = 0; i < items_.size(); ++i) {
++      const Item& item = items_[i];
++      const gfx::Rect row = RowRect(static_cast<int>(i));
++      if (item.enabled && hovered_ == static_cast<int>(i)) {
++        cc::PaintFlags fill;
++        fill.setAntiAlias(true);
++        fill.setColor(SegOn());
++        canvas->DrawRoundRect(row, lum::SquareStyle() ? 0 : 6, fill);
++      }
++      const SkColor color =
++          item.enabled ? ink : SkColorSetA(ink, static_cast<SkAlpha>(255 * .4));
++      PaintMenuIcon(canvas,
++                    gfx::PointF(row.x() + kRowPad,
++                                row.y() + (row.height() - 15) / 2.0f),
++                    item.icon, color);
++      const int text_x = row.x() + kRowPad + 15 + kGap;
++      int text_right = row.right() - kRowPad;
++      if (!item.key.empty()) {
++        const int key_w = gfx::GetStringWidth(item.key, KeyFont());
++        canvas->DrawStringRect(
++            item.key, KeyFont(),
++            SkColorSetA(color, SkColorGetA(color) / 2),
++            gfx::Rect(text_right - key_w, row.y(), key_w, row.height()));
++        text_right -= key_w + 12;
++      }
++      canvas->DrawStringRect(
++          item.text, TextFont(), color,
++          gfx::Rect(text_x, row.y(), text_right - text_x, row.height()));
++    }
++  }
++
++  bool OnMousePressed(const ui::MouseEvent& event) override { return true; }
++
++  void OnMouseReleased(const ui::MouseEvent& event) override {
++    const int row = RowAt(event.location());
++    if (row < 0 || !items_[row].enabled || !items_[row].action) {
++      return;
++    }
++    base::OnceClosure action = std::move(items_[row].action);
++    GetWidget()->Close();
++    std::move(action).Run();
++  }
++
++  void OnMouseMoved(const ui::MouseEvent& event) override {
++    SetHovered(RowAt(event.location()));
++  }
++  void OnMouseEntered(const ui::MouseEvent& event) override {
++    SetHovered(RowAt(event.location()));
++  }
++  void OnMouseExited(const ui::MouseEvent& event) override { SetHovered(-1); }
++
++  void AddedToWidget() override {
++    // .ctx.open: fades in from 4 px higher and slightly smaller.
++    gfx::Transform from;
++    from.Translate(0, -4);
++    layer()->SetOpacity(0.0f);
++    layer()->SetTransform(from);
++    views::AnimationBuilder()
++        .Once()
++        .SetDuration(base::Milliseconds(160))
++        .SetOpacity(this, 1.0f, gfx::Tween::EASE_OUT)
++        .SetTransform(this, gfx::Transform(), gfx::Tween::EASE_OUT_3);
++  }
++
++ private:
++  static constexpr int kPad = 5;
++  static constexpr int kRowHeight = 30;
++  static constexpr int kRowPad = 9;
++  static constexpr int kGap = 9;
++
++  static const gfx::FontList& TextFont() {
++    return LumUiFont(13, gfx::Font::Weight::NORMAL);
++  }
++  static const gfx::FontList& KeyFont() {
++    return LumUiFont(12, gfx::Font::Weight::NORMAL);
++  }
++
++  gfx::Rect RowRect(int i) const {
++    return gfx::Rect(kPad, kPad + kRowHeight * i, width() - kPad * 2,
++                     kRowHeight);
++  }
++  int RowAt(const gfx::Point& p) const {
++    for (size_t i = 0; i < items_.size(); ++i) {
++      if (RowRect(static_cast<int>(i)).Contains(p)) {
++        return static_cast<int>(i);
++      }
++    }
++    return -1;
++  }
++  void SetHovered(int row) {
++    if (row != hovered_) {
++      hovered_ = row;
++      SchedulePaint();
++    }
++  }
++
++  std::vector<Item> items_;
++  int hovered_ = -1;
++};
++
++BEGIN_METADATA(LumTabMenu)
++END_METADATA
++
++// "Link copied" under the bar (Lum Preview .toast): fades in, 1.3 s later
++// out again.
++class LumToast : public views::View {
++  METADATA_HEADER(LumToast, views::View)
++
++ public:
++  LumToast() {
++    SetCanProcessEventsWithinSubtree(false);
++    PrepareLayer(this);
++    layer()->SetOpacity(0.0f);
++    layer()->SetBackgroundBlur(24.0f);
++  }
++
++  void Show(std::u16string text, int top) {
++    text_ = std::move(text);
++    const int w = gfx::GetStringWidth(text_, Font()) + 28;
++    const int h = 29;
++    SetBounds((parent()->width() - w) / 2, top, w, h);
++    const float radius = lum::SquareStyle() ? 0.0f : 9.0f;
++    layer()->SetRoundedCornerRadius(gfx::RoundedCornersF(radius));
++    layer()->SetIsFastRoundedCorner(true);
++    StackOnTop(this);
++    SchedulePaint();
++    if (layer()->opacity() < 0.01f) {
++      gfx::Transform from;
++      from.Translate(0, -4);
++      layer()->SetTransform(from);
++    }
++    views::AnimationBuilder()
++        .SetPreemptionStrategy(
++            ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET)
++        .Once()
++        .SetDuration(base::Milliseconds(250))
++        .SetOpacity(this, 1.0f, gfx::Tween::EASE_OUT)
++        .At(base::TimeDelta())
++        .SetDuration(base::Milliseconds(350))
++        .SetTransform(this, gfx::Transform(), gfx::Tween::EASE_OUT_3);
++    hide_timer_.Start(FROM_HERE, base::Milliseconds(1300),
++                      base::BindOnce(&LumToast::Hide, base::Unretained(this)));
++  }
++
++  void OnPaint(gfx::Canvas* canvas) override {
++    const gfx::RectF bounds(GetLocalBounds());
++    const float radius = lum::SquareStyle() ? 0.0f : 9.0f;
++    cc::PaintFlags fill;
++    fill.setAntiAlias(true);
++    fill.setColor(PanelBg());
++    canvas->DrawRoundRect(bounds, radius, fill);
++    cc::PaintFlags line;
++    line.setAntiAlias(true);
++    line.setStyle(cc::PaintFlags::kStroke_Style);
++    line.setStrokeWidth(1.0f);
++    line.setColor(PanelLine());
++    gfx::RectF inner = bounds;
++    inner.Inset(0.5f);
++    canvas->DrawRoundRect(inner, radius, line);
++    canvas->DrawStringRectWithFlags(text_, Font(), PanelInk(),
++                                    GetLocalBounds(),
++                                    gfx::Canvas::TEXT_ALIGN_CENTER);
++  }
++
++ private:
++  static const gfx::FontList& Font() {
++    return LumUiFont(12, gfx::Font::Weight::MEDIUM);
++  }
++
++  void Hide() {
++    gfx::Transform to;
++    to.Translate(0, -4);
++    views::AnimationBuilder()
++        .SetPreemptionStrategy(
++            ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET)
++        .Once()
++        .SetDuration(base::Milliseconds(250))
++        .SetOpacity(this, 0.0f, gfx::Tween::EASE_OUT)
++        .SetTransform(this, to, gfx::Tween::EASE_OUT);
++  }
++
++  std::u16string text_;
++  base::OneShotTimer hide_timer_;
++};
++
++BEGIN_METADATA(LumToast)
++END_METADATA
++
++void ShowLumToast(BrowserWindowInterface* browser, std::u16string text) {
++  BrowserView* browser_view = BrowserView::GetBrowserViewForBrowser(browser);
++  if (!browser_view) {
++    return;
++  }
++  LumToast* toast = FindLumOverlay<LumToast>(browser);
++  if (!toast) {
++    toast = browser_view->AddChildView(std::make_unique<LumToast>());
++  }
++  // 8 px under the bar.
++  int top = 48;
++  if (views::View* bar = browser_view->top_container()) {
++    top = bar->bounds().y() + std::min(bar->height(), 40) + 8;
++  }
++  toast->Show(std::move(text), top);
++}
++
++void CopyLumLink(BrowserWindowInterface* browser, const GURL& url) {
++  ui::ScopedClipboardWriter(ui::ClipboardBuffer::kCopyPaste)
++      .WriteText(base::UTF8ToUTF16(url.spec()));
++  ShowLumToast(browser, LumText(u"Skopiowano link", u"Link copied"));
++}
++
++// The card of the QR dialog (Lum Preview .qr-card): 300 px wide, 20 px
++// padding, the title, the code on a 220 px white square, the link, and
++// "Copy link" / "Done".
++class LumQrCard : public views::View {
++  METADATA_HEADER(LumQrCard, views::View)
++
++ public:
++  static constexpr int kWidth = 300;
++  static constexpr int kPad = 20;
++  static constexpr int kGap = 14;
++  static constexpr int kTitle = 17;
++  static constexpr int kCode = 220;
++  static constexpr int kUrl = 16;
++  static constexpr int kButton = 32;
++  static constexpr int kHeight =
++      kPad + kTitle + kGap + kCode + kGap + kUrl + kGap + kButton + kPad;
++
++  LumQrCard(const GURL& url,
++            base::RepeatingClosure copy,
++            base::RepeatingClosure done)
++      : url_(base::UTF8ToUTF16(url.spec())) {
++    PrepareLayer(this);
++    const std::string spec = url.spec();
++    if (auto code = qr_code_generator::GenerateCode(base::as_byte_span(spec));
++        code.has_value()) {
++      modules_ = std::move(code->data);
++      size_ = code->qr_size;
++    }
++    const int y = kHeight - kPad - kButton;
++    const int w = (kWidth - kPad * 2 - 8) / 2;
++    AddButton(LumText(u"Kopiuj link", u"Copy link"), false, std::move(copy))
++        ->SetBounds(kPad, y, w, kButton);
++    AddButton(LumText(u"Gotowe", u"Done"), true, std::move(done))
++        ->SetBounds(kWidth - kPad - w, y, w, kButton);
++  }
++
++  void OnPaint(gfx::Canvas* canvas) override {
++    const gfx::RectF bounds(GetLocalBounds());
++    const bool square = lum::SquareStyle();
++    cc::PaintFlags fill;
++    fill.setAntiAlias(true);
++    fill.setColor(PanelBg());
++    canvas->DrawRoundRect(bounds, square ? 0 : 16, fill);
++    cc::PaintFlags line;
++    line.setAntiAlias(true);
++    line.setStyle(cc::PaintFlags::kStroke_Style);
++    line.setStrokeWidth(1.0f);
++    line.setColor(PanelLine());
++    gfx::RectF inner = bounds;
++    inner.Inset(0.5f);
++    canvas->DrawRoundRect(inner, square ? 0 : 16, line);
++
++    const SkColor ink = PanelInk();
++    int y = kPad;
++    canvas->DrawStringRectWithFlags(
++        LumText(u"Zeskanuj, aby otworzyć na telefonie",
++                u"Scan to open on your phone"),
++        LumUiFont(14, gfx::Font::Weight::MEDIUM), ink,
++        gfx::Rect(kPad, y, kWidth - kPad * 2, kTitle),
++        gfx::Canvas::TEXT_ALIGN_CENTER);
++    y += kTitle + kGap;
++
++    // .qr-img: white, 12 px padding, rounded 12 px.
++    const gfx::Rect code((kWidth - kCode) / 2, y, kCode, kCode);
++    cc::PaintFlags white;
++    white.setAntiAlias(true);
++    white.setColor(SK_ColorWHITE);
++    canvas->DrawRoundRect(code, square ? 0 : 12, white);
++    if (size_ > 0) {
++      const float module = (kCode - 24.0f) / size_;
++      cc::PaintFlags dark;
++      dark.setAntiAlias(false);
++      dark.setColor(SK_ColorBLACK);
++      for (int row = 0; row < size_; ++row) {
++        for (int col = 0; col < size_; ++col) {
++          if (modules_[row * size_ + col] & 1) {
++            const float x0 = code.x() + 12 + col * module;
++            const float y0 = code.y() + 12 + row * module;
++            canvas->DrawRect(
++                gfx::RectF(x0, y0, module + 0.35f, module + 0.35f), dark);
++          }
++        }
++      }
++    }
++    y += kCode + kGap;
++
++    // .qr-u: 12 px, opacity .65, one line with an ellipsis.
++    const gfx::FontList& url_font = LumUiFont(12, gfx::Font::Weight::NORMAL);
++    canvas->DrawStringRectWithFlags(
++        gfx::ElideText(url_, url_font, kWidth - kPad * 2, gfx::ELIDE_TAIL),
++        url_font, SkColorSetA(ink, static_cast<SkAlpha>(255 * .65)),
++        gfx::Rect(kPad, y, kWidth - kPad * 2, kUrl),
++        gfx::Canvas::TEXT_ALIGN_CENTER);
++  }
++
++ private:
++  views::View* AddButton(std::u16string text,
++                         bool primary,
++                         base::RepeatingClosure clicked) {
++    return AddChildView(std::make_unique<LumPanelItem>(
++        base::BindRepeating(
++            [](std::u16string text, bool primary, gfx::Canvas* canvas,
++               const gfx::Rect& bounds, bool hovered) {
++              cc::PaintFlags fill;
++              fill.setAntiAlias(true);
++              fill.setColor(primary || hovered ? SegOn() : SegBg());
++              canvas->DrawRoundRect(bounds, lum::SquareStyle() ? 0 : 8, fill);
++              canvas->DrawStringRectWithFlags(
++                  text, LumUiFont(13, gfx::Font::Weight::MEDIUM), PanelInk(),
++                  bounds, gfx::Canvas::TEXT_ALIGN_CENTER);
++            },
++            std::move(text), primary),
++        std::move(clicked)));
++  }
++
++  std::u16string url_;
++  std::vector<uint8_t> modules_;
++  int size_ = 0;
++};
++
++BEGIN_METADATA(LumQrCard)
++END_METADATA
++
++// The QR dialog (Lum Preview .qr-wrap): over the whole window, dimmed and
++// slightly blurred; a click outside the card, Esc or Done closes it.
++class LumQrDialog : public views::View, public views::ViewObserver {
++  METADATA_HEADER(LumQrDialog, views::View)
++
++ public:
++  LumQrDialog(BrowserWindowInterface* browser, const GURL& url)
++      : browser_(browser), url_(url) {
++    PrepareLayer(this);
++    layer()->SetBackgroundBlur(6.0f);
++    layer()->SetOpacity(0.0f);
++    SetFocusBehavior(FocusBehavior::ALWAYS);
++    card_ = AddChildView(std::make_unique<LumQrCard>(
++        url,
++        base::BindRepeating(&LumQrDialog::CopyLink, base::Unretained(this)),
++        base::BindRepeating(&LumQrDialog::Close, base::Unretained(this))));
++    GetViewAccessibility().SetRole(ax::mojom::Role::kDialog);
++    GetViewAccessibility().SetName(LumText(u"Kod QR", u"QR code"));
++  }
++
++  void Open() {
++    observation_.Observe(parent());
++    Fit();
++    StackOnTop(this);
++    RequestFocus();
++    views::AnimationBuilder()
++        .Once()
++        .SetDuration(base::Milliseconds(250))
++        .SetOpacity(this, 1.0f, gfx::Tween::EASE_OUT);
++    gfx::Transform from;
++    from.Translate(LumQrCard::kWidth * 0.015f, 8 + LumQrCard::kHeight * 0.015f);
++    from.Scale(0.97f, 0.97f);
++    card_->layer()->SetTransform(from);
++    views::AnimationBuilder()
++        .Once()
++        .SetDuration(base::Milliseconds(350))
++        .SetTransform(card_, gfx::Transform(), gfx::Tween::EASE_OUT_3);
++  }
++
++  void Close() {
++    if (closing_) {
++      return;
++    }
++    closing_ = true;
++    SetCanProcessEventsWithinSubtree(false);
++    observation_.Reset();
++    views::AnimationBuilder()
++        .Once()
++        .SetDuration(base::Milliseconds(250))
++        .SetOpacity(this, 0.0f, gfx::Tween::EASE_OUT);
++    if (TabStripModel* model = browser_->GetTabStripModel()) {
++      if (content::WebContents* contents = model->GetActiveWebContents()) {
++        contents->Focus();
++      }
++    }
++    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++        FROM_HERE,
++        base::BindOnce(
++            [](std::unique_ptr<views::ViewTracker> tracker,
++               BrowserWindowInterface* browser) {
++              if (views::View* view = tracker->view()) {
++                view->parent()->RemoveChildViewT(view);
++              }
++              if (LumTabStrip* strip = LumTabStrip::FromBrowser(browser)) {
++                strip->UpdateHoverForLum();
++              }
++            },
++            std::make_unique<views::ViewTracker>(this), browser_),
++        base::Milliseconds(260));
++  }
++
++  bool closing() const { return closing_; }
++
++  void OnPaint(gfx::Canvas* canvas) override {
++    canvas->FillRect(GetLocalBounds(), SkColorSetARGB(0x59, 0, 0, 0));
++  }
++
++  bool OnMousePressed(const ui::MouseEvent& event) override { return true; }
++  void OnMouseReleased(const ui::MouseEvent& event) override {
++    if (!card_->bounds().Contains(event.location())) {
++      Close();
++    }
++  }
++  bool SkipDefaultKeyEventProcessing(const ui::KeyEvent& event) override {
++    return event.key_code() == ui::VKEY_ESCAPE ||
++           event.key_code() == ui::VKEY_RETURN;
++  }
++  bool OnKeyPressed(const ui::KeyEvent& event) override {
++    if (event.key_code() == ui::VKEY_ESCAPE ||
++        event.key_code() == ui::VKEY_RETURN) {
++      Close();
++      return true;
++    }
++    return false;
++  }
++
++  // views::ViewObserver: follows the window size.
++  void OnViewBoundsChanged(views::View* observed_view) override { Fit(); }
++
++ private:
++  void Fit() {
++    SetBoundsRect(parent()->GetLocalBounds());
++    card_->SetBounds((width() - LumQrCard::kWidth) / 2,
++                     (height() - LumQrCard::kHeight) / 2, LumQrCard::kWidth,
++                     LumQrCard::kHeight);
++  }
++
++  void CopyLink() { CopyLumLink(browser_, url_); }
++
++  const raw_ptr<BrowserWindowInterface> browser_;
++  const GURL url_;
++  raw_ptr<LumQrCard> card_ = nullptr;
++  bool closing_ = false;
++  base::ScopedObservation<views::View, views::ViewObserver> observation_{this};
++};
++
++BEGIN_METADATA(LumQrDialog)
++END_METADATA
++
++}  // namespace
++
++void ShowLumTabMenu(LumTabStrip* strip,
++                    int index,
++                    const gfx::Point& screen_point,
++                    views::Widget* parent) {
++  std::vector<LumTabMenu::Item> items;
++  base::WeakPtr<LumTabStrip> weak = strip->AsWeakPtr();
++  const auto run = [](base::WeakPtr<LumTabStrip> strip, int index,
++                      void (LumTabStrip::*method)(int)) {
++    if (strip) {
++      (strip.get()->*method)(index);
++    }
++  };
++  items.push_back({LumMenuIcon::kCopy, LumText(u"Kopiuj link", u"Copy link"),
++                   std::u16string(), strip->CanCopyLink(index),
++                   base::BindOnce(run, weak, index, &LumTabStrip::CopyLink)});
++  items.push_back({LumMenuIcon::kQr, LumText(u"Pokaż kod QR", u"Show QR code"),
++                   std::u16string(), strip->CanShowQrCode(index),
++                   base::BindOnce(run, weak, index, &LumTabStrip::ShowQrCode)});
++  items.push_back({LumMenuIcon::kClose, LumText(u"Zamknij kartę", u"Close tab"),
++                   u"Ctrl+W", true,
++                   base::BindOnce(run, weak, index, &LumTabStrip::CloseTab)});
++
++  auto delegate = std::make_unique<views::BubbleDialogDelegate>(
++      nullptr, views::BubbleBorder::TOP_LEFT);
++  delegate->set_parent_window(parent->GetNativeView());
++  delegate->SetAnchorRect(gfx::Rect(screen_point, gfx::Size()));
++  delegate->SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
++  delegate->set_margins(gfx::Insets());
++  delegate->SetShowTitle(false);
++  delegate->SetShowCloseButton(false);
++  delegate->set_corner_radius(lum::SquareStyle() ? 2 : 10);
++  delegate->SetBackgroundColor(PanelBg());
++  delegate->SetContentsView(std::make_unique<LumTabMenu>(std::move(items)));
++  delegate->RegisterWindowClosingCallback(
++      base::BindOnce(&LumTabStrip::SetMenuOpen, weak, false));
++  strip->SetMenuOpen(true);
++  views::BubbleDialogDelegate::CreateBubbleDeprecated(
++      std::move(delegate), views::Widget::InitParams::NATIVE_WIDGET_OWNS_WIDGET)
++      ->Show();
++}
++
++namespace {
++
++// Clear mode: set on the BrowserView while the open page is docked.
++DEFINE_UI_CLASS_PROPERTY_KEY(bool, kLumPageDockedKey, false)
++
++// Clear mode: tells whether a tab's page is scrolled to the very top, from
++// the frame metadata the page's compositor sends anyway (no script in the
++// page).
++class LumScrollWatcher
++    : public content::WebContentsUserData<LumScrollWatcher>,
++      public content::WebContentsObserver,
++      public content::RenderFrameMetadataProvider::Observer,
++      public content::RenderWidgetHostObserver {
++ public:
++  ~LumScrollWatcher() override { Detach(); }
++
++  bool at_top() const { return at_top_; }
++  void SetChanged(base::RepeatingClosure changed) {
++    changed_ = std::move(changed);
++  }
++
++  // content::WebContentsObserver:
++  void RenderFrameHostChanged(content::RenderFrameHost* old_host,
++                              content::RenderFrameHost* new_host) override {
++    if (new_host && new_host->IsInPrimaryMainFrame()) {
++      Attach();
++    }
++  }
++  void PrimaryPageChanged(content::Page& page) override { Attach(); }
++
++  // content::RenderWidgetHostObserver:
++  void RenderWidgetHostDestroyed(content::RenderWidgetHost* host) override {
++    Detach();
++  }
++
++  // content::RenderFrameMetadataProvider::Observer:
++  void OnRenderFrameMetadataChangedBeforeActivation(
++      const cc::RenderFrameMetadata& metadata) override {}
++  void OnRenderFrameMetadataChangedAfterActivation(
++      base::TimeTicks activation_time) override {
++    if (provider_) {
++      Set(provider_->LastRenderFrameMetadata().is_scroll_offset_at_top);
++    }
++  }
++  void OnRenderFrameSubmission() override {}
++  void OnLocalSurfaceIdChanged(
++      const cc::RenderFrameMetadata& metadata) override {}
++
++ private:
++  friend class content::WebContentsUserData<LumScrollWatcher>;
++
++  explicit LumScrollWatcher(content::WebContents* contents)
++      : content::WebContentsUserData<LumScrollWatcher>(*contents),
++        content::WebContentsObserver(contents) {
++    Attach();
++  }
++
++  void Attach() {
++    content::RenderWidgetHost* host =
++        web_contents()->GetPrimaryMainFrame()->GetRenderWidgetHost();
++    if (host == host_) {
++      return;
++    }
++    Detach();
++    if (!host) {
++      return;
++    }
++    host_ = host;
++    host_->AddObserver(this);
++    provider_ = static_cast<content::RenderWidgetHostImpl*>(host)
++                    ->render_frame_metadata_provider();
++    provider_->AddObserver(this);
++    Set(provider_->LastRenderFrameMetadata().is_scroll_offset_at_top);
++  }
++
++  void Detach() {
++    if (provider_) {
++      provider_->RemoveObserver(this);
++      provider_ = nullptr;
++    }
++    if (host_) {
++      host_->RemoveObserver(this);
++      host_ = nullptr;
++    }
++  }
++
++  void Set(bool at_top) {
++    if (at_top == at_top_) {
++      return;
++    }
++    at_top_ = at_top;
++    if (changed_) {
++      changed_.Run();
++    }
++  }
++
++  raw_ptr<content::RenderWidgetHost> host_ = nullptr;
++  raw_ptr<content::RenderFrameMetadataProvider> provider_ = nullptr;
++  bool at_top_ = true;
++  base::RepeatingClosure changed_;
++
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++};
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(LumScrollWatcher);
++
++// Clear mode: the dark shade behind the bar while the page runs under it
++// (Lum Preview .scrim): 84 px, rgba(0,0,0,.7) fading into the page. Also
++// samples the page color every 4 s (setInterval in renderer.js), as pages
++// change under the bar.
++class LumShade : public views::View {
++  METADATA_HEADER(LumShade, views::View)
++
++ public:
++  explicit LumShade(base::RepeatingClosure every_4s) {
++    SetCanProcessEventsWithinSubtree(false);
++    PrepareLayer(this);
++    layer()->SetOpacity(0.0f);
++    timer_.Start(FROM_HERE, base::Seconds(4), std::move(every_4s));
++  }
++
++  void SetShown(bool shown) {
++    if (shown == shown_) {
++      return;
++    }
++    shown_ = shown;
++    views::AnimationBuilder()
++        .SetPreemptionStrategy(
++            ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET)
++        .Once()
++        .SetDuration(base::Milliseconds(500))
++        .SetOpacity(this, shown ? 1.0f : 0.0f, gfx::Tween::EASE_IN_OUT);
++  }
++
++  void OnPaint(gfx::Canvas* canvas) override {
++    // rgba(0,0,0,.7) -> .6 at 30 % -> .34 at 55 % -> .12 at 78 % -> 0.
++    const SkPoint points[2] = {SkPoint::Make(0, 0),
++                               SkPoint::Make(0, height())};
++    const SkColor4f colors[5] = {{0, 0, 0, .7f},
++                                 {0, 0, 0, .6f},
++                                 {0, 0, 0, .34f},
++                                 {0, 0, 0, .12f},
++                                 {0, 0, 0, 0}};
++    const SkScalar positions[5] = {0, .3f, .55f, .78f, 1};
++    cc::PaintFlags shade;
++    shade.setShader(cc::PaintShader::MakeLinearGradient(
++        points, colors, positions, 5, SkTileMode::kClamp));
++    canvas->DrawRect(gfx::RectF(0, 0, width(), height()), shade);
++  }
++
++ private:
++  bool shown_ = false;
++  base::RepeatingTimer timer_;
++};
++
++BEGIN_METADATA(LumShade)
++END_METADATA
++
++// Clear mode: docks the open page (scrolled to the top, a web page) below
++// the bar, or shows the shade while it runs under it. Lum's own pages (the
++// start page, error pages) get neither.
++void UpdateLumDock(BrowserWindowInterface* browser) {
++  BrowserView* browser_view = BrowserView::GetBrowserViewForBrowser(browser);
++  if (!browser_view) {
++    return;
++  }
++  content::WebContents* contents =
++      browser->GetTabStripModel()->GetActiveWebContents();
++  bool docked = false;
++  bool shade = false;
++  if (lum::GetBarMode() == lum::BarMode::kClear && contents) {
++    const bool own = contents->GetVisibleURL().SchemeIs("chrome") ||
++                     contents->GetPrimaryMainFrame()->IsErrorDocument();
++    const LumScrollWatcher* watcher =
++        LumScrollWatcher::FromWebContents(contents);
++    const bool at_top = !watcher || watcher->at_top();
++    docked = !own && at_top;
++    shade = !own && !at_top;
++  }
++  if (browser_view->GetProperty(kLumPageDockedKey) != docked) {
++    browser_view->SetProperty(kLumPageDockedKey, docked);
++    browser_view->InvalidateLayout();
++  }
++  if (LumShade* view = FindLumOverlay<LumShade>(browser)) {
++    view->SetShown(shade);
++  }
++}
++
++}  // namespace
++
++namespace lum {
++
++bool IsPageDocked(const views::View* browser_view) {
++  return browser_view && browser_view->GetProperty(kLumPageDockedKey);
++}
++
++}  // namespace lum
+ 
+ namespace {
+ 
+@@ -1665,12 +2710,90 @@
+   page_light_ = lum::ThemeIsLight();
+   SetCanProcessEventsWithinSubtree(false);
+   model_->AddObserver(this);
++  // Reduced motion (Windows "Animation effects" off): animations finish
++  // almost at once, like transition-duration: .01s in Lum Preview.
++  if (gfx::Animation::PrefersReducedMotion()) {
++    static base::NoDestructor<gfx::ScopedAnimationDurationScaleMode> reduced(
++        gfx::ScopedAnimationDurationScaleMode::NON_ZERO_DURATION);
++  }
+   Rebuild();
+ }
+ 
+ LumTabStrip::~LumTabStrip() {
+   if (model_) {
+     model_->RemoveObserver(this);
++  }
++}
++
++// The 2 px loading bar at the very top of the window (.progress in Lum
++// Preview): grows to 70% over 6 s while the open tab loads, then runs to the
++// end and fades out. Only the compositor animates it.
++class LumProgressBar : public views::View {
++  METADATA_HEADER(LumProgressBar, views::View)
++
++ public:
++  LumProgressBar() {
++    SetCanProcessEventsWithinSubtree(false);
++    PrepareLayer(this);
++    layer()->SetOpacity(0.0f);
++    layer()->SetTransform(Scale(0.0f));
++  }
++
++  void OnPaint(gfx::Canvas* canvas) override {
++    canvas->FillRect(GetLocalBounds(), SkColorSetRGB(0x8F, 0xB4, 0xFF));
++  }
++
++  void SetRunning(bool running) {
++    if (running == running_) {
++      return;
++    }
++    running_ = running;
++    if (running_) {
++      // .progress.run: opacity .9 in 0.2 s, width to 70% over 6 s.
++      layer()->GetAnimator()->StopAnimating();
++      layer()->SetTransform(Scale(0.0f));
++      views::AnimationBuilder()
++          .SetPreemptionStrategy(
++              ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET)
++          .Once()
++          .SetDuration(base::Milliseconds(200))
++          .SetOpacity(this, 0.9f)
++          .At(base::TimeDelta())
++          .SetDuration(base::Seconds(6))
++          .SetTransform(this, Scale(0.7f), gfx::Tween::EASE_OUT_3);
++      return;
++    }
++    // .progress.done: to the end in 0.25 s, then fade out over 0.5 s.
++    views::AnimationBuilder()
++        .SetPreemptionStrategy(
++            ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET)
++        .Once()
++        .SetDuration(base::Milliseconds(250))
++        .SetTransform(this, Scale(1.0f), gfx::Tween::EASE_OUT)
++        .Then()
++        .SetDuration(base::Milliseconds(500))
++        .SetOpacity(this, 0.0f, gfx::Tween::EASE_OUT)
++        .Then()
++        .SetDuration(base::TimeDelta())
++        .SetTransform(this, Scale(0.0f));
++  }
++
++ private:
++  static gfx::Transform Scale(float x) {
++    gfx::Transform transform;
++    transform.Scale(std::max(x, 0.0001f), 1.0f);
++    return transform;
++  }
++
++  bool running_ = false;
++};
++
++BEGIN_METADATA(LumProgressBar)
++END_METADATA
++
++void LumTabStrip::SetProgress(bool running) {
++  if (auto* bar = static_cast<LumProgressBar*>(progress_tracker_.view())) {
++    bar->SetRunning(running);
+   }
+ }
+ 
+@@ -1765,7 +2888,7 @@
+ void LumTabStrip::CopyLink(int index) {
+   if (CanCopyLink(index)) {
+     // Copies the full URL; shows the "Link copied" message under the bar.
+-    chrome::CopyURL(browser_, model_->GetWebContentsAt(index));
++    CopyLumLink(browser_, model_->GetWebContentsAt(index)->GetVisibleURL());
+   }
+ }
+ 
+@@ -1773,11 +2896,19 @@
+   if (!CanShowQrCode(index)) {
+     return;
+   }
+-  content::WebContents* contents = model_->GetWebContentsAt(index);
+-  if (auto* controller =
+-          qrcode_generator::QRCodeGeneratorBubbleController::Get(contents)) {
+-    controller->ShowBubble(contents->GetVisibleURL());
+-  }
++  BrowserView* browser_view = BrowserView::GetBrowserViewForBrowser(browser_);
++  if (!browser_view) {
++    return;
++  }
++  if (LumQrDialog* open = FindLumOverlay<LumQrDialog>(browser_)) {
++    browser_view->RemoveChildViewT(open);
++  }
++  // Lum's own dialog (Lum Preview .qr-wrap), not Chromium's QR bubble.
++  browser_view
++      ->AddChildView(std::make_unique<LumQrDialog>(
++          browser_, model_->GetWebContentsAt(index)->GetVisibleURL()))
++      ->Open();
++  UpdateHover();
+ }
+ 
+ void LumTabStrip::ActivateTab(int index) {
+@@ -1787,6 +2918,11 @@
+ }
+ 
+ void LumTabStrip::CloseTab(int index) {
++  // The last tab: a new tab opens in its place (chrome::CloseTab).
++  if (model_->count() == 1 && model_->ContainsIndex(index)) {
++    chrome::CloseTab(browser_);
++    return;
++  }
+   if (model_->ContainsIndex(index)) {
+     model_->CloseWebContentsAt(index, TabCloseTypes::CLOSE_USER_GESTURE);
+   }
+@@ -1825,6 +2961,21 @@
+   SetShown(true);
+   UpdateTabs();
+   field->Open();
++  // .newfield: slides in from 6 px to the left (nf-in, 0.35 s).
++  if (!field->layer()) {
++    PrepareLayer(field);
++  }
++  gfx::Transform from;
++  from.Translate(-6, 0);
++  field->layer()->SetOpacity(0.0f);
++  field->layer()->SetTransform(from);
++  views::AnimationBuilder()
++      .SetPreemptionStrategy(
++          ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET)
++      .Once()
++      .SetDuration(base::Milliseconds(350))
++      .SetOpacity(field, 1.0f, gfx::Tween::EASE_OUT)
++      .SetTransform(field, gfx::Transform(), gfx::Tween::EASE_OUT_3);
+ }
+ 
+ void LumTabStrip::CloseNewTabField() {
+@@ -1887,10 +3038,18 @@
+       this, GetWidget()->GetNativeWindow(),
+       {ui::EventType::kMouseMoved, ui::EventType::kMouseEntered,
+        ui::EventType::kMouseExited, ui::EventType::kMouseDragged});
++  focus_manager_ = GetFocusManager();
++  if (focus_manager_) {
++    focus_manager_->AddFocusChangeListener(this);
++  }
+ }
+ 
+ void LumTabStrip::RemovedFromWidget() {
+   event_monitor_.reset();
++  if (focus_manager_) {
++    focus_manager_->RemoveFocusChangeListener(this);
++    focus_manager_ = nullptr;
++  }
+ }
+ 
+ void LumTabStrip::CreateLine() {
+@@ -1908,8 +3067,19 @@
+     }
+     browser_view->ReorderChildView(bar, browser_view->children().size());
+   }
++  // Clear mode's shade; it also samples the page color every 4 s while the
++  // window is active.
++  browser_view->AddChildView(std::make_unique<LumShade>(base::BindRepeating(
++      [](base::WeakPtr<LumTabStrip> strip) {
++        if (strip && strip->GetWidget() && strip->GetWidget()->IsActive()) {
++          strip->Sample();
++        }
++      },
++      weak_factory_.GetWeakPtr())));
+   line_tracker_.SetView(
+       browser_view->AddChildView(std::make_unique<LumOpenTabLine>()));
++  progress_tracker_.SetView(
++      browser_view->AddChildView(std::make_unique<LumProgressBar>()));
+   if (parent()) {
+     auto* fill_view = parent()->AddChildViewAt(
+         std::make_unique<LumTabFill>(this),
+@@ -1961,6 +3131,21 @@
+ 
+ void LumTabStrip::OnActiveContentsChanged() {
+   content::WebContents* contents = model_->GetActiveWebContents();
++  // Clear mode: the page docks below the bar while scrolled to the top; when
++  // it scrolls, its color is sampled again.
++  if (contents && lum::GetBarMode() == lum::BarMode::kClear) {
++    LumScrollWatcher::CreateForWebContents(contents);
++    LumScrollWatcher::FromWebContents(contents)->SetChanged(base::BindRepeating(
++        [](base::WeakPtr<LumTabStrip> strip,
++           const content::WebContents* changed) {
++          if (strip && strip->active_contents_ == changed) {
++            UpdateLumDock(strip->browser_);
++            strip->SampleSoon(base::Milliseconds(260));
++          }
++        },
++        weak_factory_.GetWeakPtr(), base::Unretained(contents)));
++  }
++  UpdateLumDock(browser_);
+   if (contents == active_contents_ && page_watcher_) {
+     return;
+   }
+@@ -1974,7 +3159,19 @@
+   page_watcher_ = std::make_unique<LumPageWatcher>(
+       contents,
+       base::BindRepeating(&LumTabStrip::OnActiveContentsStoppedLoading,
+-                          weak_factory_.GetWeakPtr()));
++                          weak_factory_.GetWeakPtr()),
++      base::BindRepeating(&LumTabStrip::OnActiveContentsStartedLoading,
++                          weak_factory_.GetWeakPtr()),
++      base::BindRepeating(
++          [](base::WeakPtr<LumTabStrip> strip) {
++            if (strip && strip->active_contents_for_lum()) {
++              LumStyleErrorPage(strip->active_contents_for_lum());
++            }
++          },
++          weak_factory_.GetWeakPtr()));
++  LumStyleErrorPage(contents);
++  // The progress bar shows the open tab's loading (progress() in renderer.js).
++  SetProgress(contents->IsLoading());
+   // The color the tab had last time, until it is sampled again.
+   auto it = colors_.find(contents);
+   if (it != colors_.end()) {
+@@ -1985,7 +3182,14 @@
+   SampleSoon(base::Milliseconds(160));
+ }
+ 
++void LumTabStrip::OnActiveContentsStartedLoading() {
++  SetProgress(true);
++  UpdateLumDock(browser_);
++}
++
+ void LumTabStrip::OnActiveContentsStoppedLoading() {
++  SetProgress(false);
++  UpdateLumDock(browser_);
+   // Once the page is really ready, and once more a moment later, because some
+   // pages pull in content after loading (sampleWhenReady() in renderer.js).
+   SampleSoon(base::Milliseconds(300));
+@@ -2093,6 +3297,22 @@
+       parent(), line_view->parent(), gfx::Point());
+   line_view->SetBounds(0, bar_origin.y(), line_view->parent()->width(),
+                        kBarHeight);
++  if (views::View* progress = progress_tracker_.view()) {
++    progress->SetBounds(0, bar_origin.y(), progress->parent()->width(), 2);
++    if (progress->layer() && progress->layer()->parent()) {
++      progress->layer()->parent()->StackAtTop(progress->layer());
++    }
++  }
++  // Clear mode's shade: 84 px from the top, over the page, under the bar.
++  if (LumShade* shade = FindLumOverlay<LumShade>(browser_)) {
++    shade->SetBounds(0, bar_origin.y(), shade->parent()->width(), 84);
++    BrowserView* browser_view = BrowserView::GetBrowserViewForBrowser(browser_);
++    views::View* bar = browser_view ? browser_view->top_container() : nullptr;
++    if (bar && bar->layer() && shade->layer()->parent() &&
++        shade->layer()->parent() == bar->layer()->parent()) {
++      shade->layer()->parent()->StackBelow(shade->layer(), bar->layer());
++    }
++  }
+ 
+   // The open tab's edges, clipped to the tabs; a tab that is (almost) not
+   // visible gives a straight line (activeEdges() in renderer.js).
+@@ -2179,6 +3399,20 @@
+     tab->SetData(i, helper ? helper->GetTitle() : std::u16string(),
+                  helper ? helper->GetFavicon() : ui::ImageModel(),
+                  i == model_->active_index(), dense);
++    // The moon on Lum's start page, a globe when the page has no icon; the
++    // icon pulses while loading.
++    content::WebContents* const contents = model_->GetWebContentsAt(i);
++    const GURL& url = contents->GetVisibleURL();
++    LumTabIcon icon = LumTabIcon::kFavicon;
++    if (url.SchemeIs("chrome") &&
++        (url.host() == "new-tab-page-third-party" || url.host() == "newtab")) {
++      icon = LumTabIcon::kMoon;
++    } else if (auto* driver =
++                   favicon::ContentFaviconDriver::FromWebContents(contents);
++               !driver || !driver->FaviconIsValid()) {
++      icon = LumTabIcon::kGlobe;
++    }
++    tab->SetLoading(contents->IsLoading(), icon);
+     tab->SetBounds(IsDragged(i) ? drag_x_ : x, kTabTop, tab_width, kTabHeight);
+     if (IsDragged(i)) {
+       tab->layer()->parent()->StackAtTop(tab->layer());
+@@ -2226,7 +3460,7 @@
+     in_reach = over_window && from_top >= -6 &&
+                from_top < (shown_ ? 80 : kBarHeight);
+   }
+-  SetShown(in_reach || adding_ || lum::GetBarMode() == lum::BarMode::kFull);
++  SetShown(in_reach || KeepShown());
+ 
+   // The address stays while the cursor is near it or while it is edited.
+   bool keep_address = !shown_;
+@@ -2246,6 +3480,39 @@
+   SetAddressShown(keep_address);
+ }
+ 
++bool LumTabStrip::KeepShown() {
++  // shown() in renderer.js: the field in place of the plus, a tab being
++  // dragged, the tab menu, settings, the QR dialog, the address being edited.
++  if (adding_ || drag_active_ || menu_open_ || panel_widget_view_.view() ||
++      lum::GetBarMode() == lum::BarMode::kFull) {
++    return true;
++  }
++  if (parent()) {
++    if (LocationBarView* location_bar =
++            static_cast<ToolbarView*>(parent())->location_bar_view()) {
++      if (OmniboxViewViews* omnibox = location_bar->omnibox_view();
++          omnibox && omnibox->HasFocus()) {
++        return true;
++      }
++    }
++  }
++  if (LumQrDialog* qr = FindLumOverlay<LumQrDialog>(browser_);
++      qr && !qr->closing()) {
++    return true;
++  }
++  return false;
++}
++
++void LumTabStrip::SetMenuOpen(bool open) {
++  menu_open_ = open;
++  UpdateHover();
++}
++
++void LumTabStrip::OnDidChangeFocus(views::View* focused_before,
++                                   views::View* focused_now) {
++  UpdateHover();
++}
++
+ void LumTabStrip::ToggleSettingsPanel(views::View* anchor) {
+   if (views::View* open = panel_widget_view_.view()) {
+     open->GetWidget()->Close();
+@@ -2279,6 +3546,18 @@
+   browser_->GetProfile()->GetPrefs()->SetString(pref, value);
+   LoadOptions();
+   ApplyOptions();
++  // Open start pages take the new theme color and bar mode right away
++  // (lumTheme() / lumBar() in Lum Preview); error pages are recolored.
++  for (int i = 0; i < model_->count(); ++i) {
++    content::WebContents* contents = model_->GetWebContentsAt(i);
++    const GURL& url = contents->GetVisibleURL();
++    if (url.SchemeIs("chrome") &&
++        (url.host() == "new-tab-page-third-party" || url.host() == "newtab")) {
++      contents->GetController().Reload(content::ReloadType::NORMAL, false);
++    } else {
++      LumStyleErrorPage(contents);
++    }
++  }
+ }
+ 
+ void LumTabStrip::ApplyOptions() {
+@@ -2360,7 +3639,7 @@
+       .SetPreemptionStrategy(
+           ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET)
+       .Once()
+-      .SetDuration(base::Milliseconds(animate ? 250 : 0))
++      .SetDuration(base::Milliseconds(animate ? 450 : 0))  // .bar 0.45 s
+       .SetOpacity(bar, shown_ ? 1.0f : 0.0f, gfx::Tween::EASE_IN_OUT);
+   if (views::Widget* widget = GetWidget()) {
+     if (views::View* frame = widget->non_client_view()
+--- a/chrome/browser/ui/views/toolbar/lum_tab_strip.h
++++ b/chrome/browser/ui/views/toolbar/lum_tab_strip.h
+@@ -20,6 +20,7 @@
+ #include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/events/event_observer.h"
+ #include "ui/gfx/geometry/rect.h"
++#include "ui/views/focus/focus_manager.h"
+ #include "ui/views/view.h"
+ #include "ui/views/view_tracker.h"
+ 
+@@ -44,7 +45,8 @@
+ // strip, which Lum does not show.
+ class LumTabStrip : public views::View,
+                     public TabStripModelObserver,
+-                    public ui::EventObserver {
++                    public ui::EventObserver,
++                    public views::FocusChangeListener {
+   METADATA_HEADER(LumTabStrip, views::View)
+ 
+  public:
+@@ -120,7 +122,23 @@
+   using views::View::OnEvent;
+   void OnEvent(const ui::Event& event) override;
+ 
++  // views::FocusChangeListener: editing the address (Ctrl+L) keeps the bar
++  // shown in the Hidden mode.
++  void OnWillChangeFocus(views::View* focused_before,
++                         views::View* focused_now) override {}
++  void OnDidChangeFocus(views::View* focused_before,
++                        views::View* focused_now) override;
++
++  // A tab menu or a dialog of the bar is open: the bar stays shown meanwhile
++  // (Hidden mode), like `shown()` in Lum Preview's renderer.js.
++  void SetMenuOpen(bool open);
++  void UpdateHoverForLum() { UpdateHover(); }
++  base::WeakPtr<LumTabStrip> AsWeakPtr() { return weak_factory_.GetWeakPtr(); }
++  content::WebContents* active_contents_for_lum() { return active_contents_; }
++
+  private:
++  // Whether something keeps the bar shown although the cursor is away.
++  bool KeepShown();
+   void Rebuild();
+   void UpdateTabs();
+   void CreateLine();
+@@ -128,6 +146,10 @@
+   // Page color: sampled from the pixels right under the open tab.
+   void OnActiveContentsChanged();
+   void OnActiveContentsStoppedLoading();
++  void OnActiveContentsStartedLoading();
++  // The 2 px loading bar at the top of the window.
++  void SetProgress(bool running);
++  views::ViewTracker progress_tracker_;
+   void SampleSoon(base::TimeDelta delay);
+   void Sample();
+   void OnSampled(base::WeakPtr<content::WebContents> contents,
+@@ -163,6 +185,8 @@
+   int drag_x_ = 0;      // The dragged tab's left while dragging.
+   bool drag_active_ = false;
+   bool adding_ = false;
++  bool menu_open_ = false;
++  raw_ptr<views::FocusManager> focus_manager_ = nullptr;
+   views::ViewTracker field_tracker_;
+   // Hover glow + press feedback of back / forward / reload.
+   std::unique_ptr<LumButtonFeedback> button_feedback_;
+--- /dev/null
++++ b/chrome/browser/ui/views/toolbar/lum_dock.h
+@@ -0,0 +1,22 @@
++// Copyright 2026 The Lum Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_TOOLBAR_LUM_DOCK_H_
++#define CHROME_BROWSER_UI_VIEWS_TOOLBAR_LUM_DOCK_H_
++
++namespace views {
++class View;
++}
++
++namespace lum {
++
++// Clear mode (docs/lum-ui-spec.md, "Modes"): a web page scrolled to the very
++// top starts below Lum's bar ("docked"), so its own buttons do not collide
++// with the bar; scrolled down, it runs under the bar with a dark shade.
++// Whether the open page in `browser_view`'s window is docked now.
++bool IsPageDocked(const views::View* browser_view);
++
++}  // namespace lum
++
++#endif  // CHROME_BROWSER_UI_VIEWS_TOOLBAR_LUM_DOCK_H_
+--- a/chrome/browser/ui/views/toolbar/BUILD.gn
++++ b/chrome/browser/ui/views/toolbar/BUILD.gn
+@@ -179,6 +179,7 @@
+     "download_button_views.cc",
+     "download_button_views.h",
+     "home_button.cc",
++    "lum_dock.h",
+     "lum_tab_strip.cc",
+     "lum_tab_strip.h",
+     "overflow_button.cc",
+@@ -230,6 +231,7 @@
+   deps = [
+     ":toolbar",
+     "//base:i18n",
++    "//components/qr_code_generator",
+     "//build:branding_buildflags",
+     "//cc/paint",
+     "//chrome/app:branded_strings",
+--- a/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
++++ b/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
+@@ -16,6 +16,7 @@
+ #include "base/trace_event/trace_event.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/ui/animation/browser_animation_controller.h"
++#include "chrome/browser/ui/views/toolbar/lum_dock.h"
+ #include "chrome/browser/ui/animation/browser_animation_types.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+@@ -1062,8 +1063,9 @@
+     top_container_layout.bounds =
+         GetTopContainerBoundsInParent(top_container_local_bounds, params);
+     // Lum: in the Hidden and Clear modes the page fills the whole window and
+-    // Lum's bar lies over it.
+-    if (!lum::BarOverPage()) {
++    // Lum's bar lies over it; in Clear mode a page scrolled to the very top
++    // starts below the bar (docked).
++    if (!lum::BarOverPage() || lum::IsPageDocked(views().browser_view)) {
+       params.SetTop(top_container_layout.bounds.bottom());
+     }
+ 
+@@ -1198,8 +1200,9 @@
+     top_container_layout.bounds =
+         GetTopContainerBoundsInParent(top_container_local_bounds, params);
+     // Lum: in the Hidden and Clear modes the page fills the whole window and
+-    // Lum's bar lies over it.
+-    if (!lum::BarOverPage()) {
++    // Lum's bar lies over it; in Clear mode a page scrolled to the very top
++    // starts below the bar (docked).
++    if (!lum::BarOverPage() || lum::IsPageDocked(views().browser_view)) {
+       params.SetTop(top_container_layout.bounds.bottom());
+     }
+   }
+--- a/chrome/browser/ui/color/chrome_color_mixers.cc
++++ b/chrome/browser/ui/color/chrome_color_mixers.cc
+@@ -85,10 +85,11 @@
+                           : theme;
+   const SkColor text = lum::ThemeIsLight() ? SkColorSetRGB(0x16, 0x18, 0x1B)
+                                            : SkColorSetRGB(0xEC, 0xEC, 0xEC);
++  // Clear mode: the address field is transparent too, like the bar.
++  mixer[kColorLocationBarBackground] = ui::ColorTransform(bar);
++  mixer[kColorLocationBarBackgroundHovered] = ui::ColorTransform(bar);
+   for (ui::ColorId id :
+-       {kColorLocationBarBackground,
+-        kColorLocationBarBackgroundHovered,
+-        kColorToolbarBackgroundSubtleEmphasis,
++       {kColorToolbarBackgroundSubtleEmphasis,
+         kColorToolbarBackgroundSubtleEmphasisHovered,
+         kColorToolbarContentAreaSeparator,
+         kColorToolbarTopSeparatorFrameActive,

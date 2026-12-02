@@ -1,0 +1,130 @@
+Lum: the bar icons from Lum Preview (ui-preview/index.html).
+
+Curved back / forward arrows (19 px, 1.7 stroke) and the circular reload arrow
+(17 px) instead of Chromium's icons.
+
+--- /dev/null
++++ b/chrome/browser/ui/views/toolbar/lum_icons.h
+@@ -0,0 +1,56 @@
++// Copyright 2026 The Lum Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_TOOLBAR_LUM_ICONS_H_
++#define CHROME_BROWSER_UI_VIEWS_TOOLBAR_LUM_ICONS_H_
++
++#include "ui/gfx/vector_icon_types.h"
++
++// Lum: the bar icons from Lum Preview (ui-preview/index.html,
++// docs/lum-ui-spec.md "Layout from the left"): curved back / forward
++// (19 px, 1.7 stroke) and the circular reload arrow (17 px).
++//
++// The toolbar paints its icons at 20 px. The canvas is 120 units (6 per
++// pixel), so a 24-unit SVG drawn at 19 px is scaled by 4.75 and moved by 3,
++// at 17 px scaled by 4.25 and moved by 9. Strokes keep their round caps.
++namespace lum {
++
++inline constexpr gfx::PathElement kBackPath[] = {
++    gfx::CANVAS_DIMENSIONS, 120,
++    gfx::STROKE, 8.075f,
++    gfx::MOVE_TO, 76.625f, 29.125f,
++    gfx::CUBIC_TO, 65.7f, 42.9f, 53.35f, 51.45f, 38.625f, 60,
++    gfx::CUBIC_TO, 53.35f, 68.55f, 65.7f, 77.1f, 76.625f, 90.875f,
++};
++inline constexpr gfx::VectorIconRep kBackRep[] = {{kBackPath}};
++inline constexpr gfx::VectorIcon kBackIcon(kBackRep, 1, "lum_back");
++
++inline constexpr gfx::PathElement kForwardPath[] = {
++    gfx::CANVAS_DIMENSIONS, 120,
++    gfx::STROKE, 8.075f,
++    gfx::MOVE_TO, 43.375f, 29.125f,
++    gfx::CUBIC_TO, 54.3f, 42.9f, 66.65f, 51.45f, 81.375f, 60,
++    gfx::CUBIC_TO, 66.65f, 68.55f, 54.3f, 77.1f, 43.375f, 90.875f,
++};
++inline constexpr gfx::VectorIconRep kForwardRep[] = {{kForwardPath}};
++inline constexpr gfx::VectorIcon kForwardIcon(kForwardRep, 1, "lum_forward");
++
++// "M18.4 9.2A7 7 0 1 0 19 13" + "M19 5.5v3.9h-3.9"
++inline constexpr gfx::PathElement kReloadPath[] = {
++    gfx::CANVAS_DIMENSIONS, 120,
++    gfx::STROKE, 7.225f,
++    gfx::MOVE_TO, 87.2f, 48.1f,
++    gfx::ARC_TO, 29.75f, 29.75f, 0, 1, 0, 89.75f, 64.25f,
++    gfx::NEW_PATH,
++    gfx::STROKE, 7.225f,
++    gfx::MOVE_TO, 89.75f, 32.375f,
++    gfx::V_LINE_TO, 48.95f,
++    gfx::H_LINE_TO, 73.175f,
++};
++inline constexpr gfx::VectorIconRep kReloadRep[] = {{kReloadPath}};
++inline constexpr gfx::VectorIcon kReloadIcon(kReloadRep, 1, "lum_reload");
++
++}  // namespace lum
++
++#endif  // CHROME_BROWSER_UI_VIEWS_TOOLBAR_LUM_ICONS_H_
+--- a/chrome/browser/ui/views/toolbar/back_forward_button.cc
++++ b/chrome/browser/ui/views/toolbar/back_forward_button.cc
+@@ -7,6 +7,7 @@
+ #include "base/metrics/user_metrics.h"
+ #include "base/time/time.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
++#include "chrome/browser/ui/views/toolbar/lum_icons.h"
+ #include "chrome/browser/chained_back_navigation_tracker.h"
+ #include "chrome/browser/preloading/chrome_preloading.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
+@@ -46,12 +47,8 @@
+   SetTriggerableEventFlags(ui::EF_LEFT_MOUSE_BUTTON |
+                            ui::EF_MIDDLE_MOUSE_BUTTON);
+   if (direction == Direction::kBack) {
+-    SetVectorIcons(features::IsRoundedIconsEnabled()
+-                       ? vector_icons::kArrowBackIcon
+-                       : vector_icons::kBackArrowChromeRefreshOldIcon,
+-                   features::IsRoundedIconsEnabled()
+-                       ? vector_icons::kArrowBackIcon
+-                       : kBackArrowTouchOldIcon);
++    // Lum: the curved "<" from Lum Preview.
++    SetVectorIcons(lum::kBackIcon, lum::kBackIcon);
+     SetTooltipText(l10n_util::GetStringUTF16(IDS_TOOLTIP_BACK));
+     GetViewAccessibility().SetName(l10n_util::GetStringUTF16(IDS_ACCNAME_BACK));
+     GetViewAccessibility().SetDescription(
+@@ -60,12 +57,8 @@
+     SetProperty(views::kElementIdentifierKey, kToolbarBackButtonElementId);
+     set_menu_identifier(kToolbarBackButtonMenuElementId);
+   } else {
+-    SetVectorIcons(features::IsRoundedIconsEnabled()
+-                       ? vector_icons::kArrowForwardIcon
+-                       : vector_icons::kForwardArrowChromeRefreshOldIcon,
+-                   features::IsRoundedIconsEnabled()
+-                       ? vector_icons::kArrowForwardIcon
+-                       : kForwardArrowTouchOldIcon);
++    // Lum: the curved ">" from Lum Preview.
++    SetVectorIcons(lum::kForwardIcon, lum::kForwardIcon);
+     SetTooltipText(l10n_util::GetStringUTF16(IDS_TOOLTIP_FORWARD));
+     GetViewAccessibility().SetName(
+         l10n_util::GetStringUTF16(IDS_ACCNAME_FORWARD));
+--- a/chrome/browser/ui/views/toolbar/reload_button.cc
++++ b/chrome/browser/ui/views/toolbar/reload_button.cc
+@@ -10,6 +10,7 @@
+ #include "build/build_config.h"
+ #include "chrome/app/chrome_command_ids.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
++#include "chrome/browser/ui/views/toolbar/lum_icons.h"
+ #include "chrome/browser/command_updater.h"
+ #include "chrome/browser/external_protocol/external_protocol_handler.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -66,12 +67,9 @@
+       metrics_recorder_(
+           profile ? std::make_unique<WaapUIMetricsRecorder>(profile) : nullptr),
+       command_updater_(command_updater),
+-      reload_icon_(features::IsRoundedIconsEnabled()
+-                       ? vector_icons::kRefreshIcon
+-                       : vector_icons::kReloadChromeRefreshOldIcon),
+-      reload_touch_icon_(features::IsRoundedIconsEnabled()
+-                             ? vector_icons::kRefreshIcon
+-                             : kReloadTouchOldIcon),
++      // Lum: the circular arrow from Lum Preview.
++      reload_icon_(lum::kReloadIcon),
++      reload_touch_icon_(lum::kReloadIcon),
+       stop_icon_(features::IsRoundedIconsEnabled()
+                      ? kCloseIcon
+                      : kNavigateStopChromeRefreshOldIcon),
