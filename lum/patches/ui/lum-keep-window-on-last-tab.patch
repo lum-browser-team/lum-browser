@@ -1,0 +1,28 @@
+Lum: closing the last tab opens a new tab instead of closing the window.
+
+As in Lum Preview (closeTab() in renderer.js). Ctrl+W and the tab's cross;
+the window still closes with its own close button.
+
+--- a/chrome/browser/ui/browser_commands.cc
++++ b/chrome/browser/ui/browser_commands.cc
+@@ -1457,6 +1457,20 @@
+     return;
+   }
+ 
++  // Lum: closing the last tab opens a new tab (the start page) instead of
++  // closing the window, as in Lum Preview (closeTab() in renderer.js).
++  if (browser->GetType() == BrowserWindowInterface::TYPE_NORMAL &&
++      browser->GetTabStripModel()->count() == 1) {
++    content::WebContents* last = active_tab->GetContents();
++    NewTab(browser, NewTabTypes::kNewTabCommand);
++    TabStripModel* model = browser->GetTabStripModel();
++    const int index = model->GetIndexOfWebContents(last);
++    if (index != TabStripModel::kNoTab) {
++      model->CloseWebContentsAt(index, TabCloseTypes::CLOSE_USER_GESTURE);
++    }
++    return;
++  }
++
+   // If the selection model consists of only the indices of a single split tab,
+   // decide if just the active tab in the split is closed instead of all tabs in
+   // the split.

@@ -27,3 +27,11 @@ ui/lum-bar-modes.patch
 ui/lum-settings-button.patch
 ui/lum-start-page-center-hint.patch
 ui/lum-settings-panel.patch
+ui/lum-drag-over-page.patch
+ui/lum-bar-icons.patch
+ui/lum-start-page-fidelity.patch
+ui/lum-page-scrollbar.patch
+ui/lum-keep-window-on-last-tab.patch
+ui/lum-preview-parity.patch
+privacy/block-sensitive-permissions-by-default.patch
+branding/no-ungoogled-first-run-tab.patch

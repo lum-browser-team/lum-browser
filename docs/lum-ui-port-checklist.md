@@ -47,18 +47,40 @@ The order puts what defines Lum's look first.
        enters the top 38 px, stays within 80 px of the top. While shown, the page under it ignores clicks.
 4. [x] **Plus as an input field** (and Ctrl+T): no tab until Enter, Esc closes it; Ctrl+L behavior; the link/search detection rules.
 5. [x] **Tab context menu**: *Copy link* (with the "Link copied" message), *Show QR code*, *Close tab*. The QR dialog
-       (reuse Chromium's QR generator, our look). **Open:** the menu and the QR dialog still use Chromium's look.
+       (reuse Chromium's QR generator, our look). Lum's own menu (icons, "Ctrl+W" hint), QR dialog and toast
+       (`ui/lum-preview-parity.patch`).
 6. [x] **Drag tabs to reorder**: 5 px threshold, swap past the neighbor's middle, the dragged tab is a solid layer on top
        with no line under it, settles in 0.18 s. No tearing out into a new window.
 7. [x] **Mouse wheel scrolls the tabs** when they do not fit; the plus stays visible.
 8. [x] **Button feedback**: hover glow (`drop-shadow(0 0 3px)`, 0.45 s), press to 80 %, springy return.
 9. [x] **Other bar modes**: Clear (docking at the top, dark shade when scrolled, hysteresis ≤ 40 px), Always visible, Full.
-       **Open:** Clear mode docking at the top (needs the page scroll position) and the full 84 px shade.
+       Clear docks while the page is scrolled to the very top (from the compositor's frame metadata, no script in the
+       page); the 84 px shade only over web pages; the open tab stays transparent inside.
 10. [x] **Themes, Style (Round / Square, r=0), Window buttons Colored / Plain**. The settings page design is not ready
         (olehnykorovych designs it). Until then keep these as prefs (or `chrome://flags` entries) with no settings UI.
 11. [x] **Small things**: thin scrollbar, the "Couldn't open the page" screen in the theme color, "new window" links open a tab
-        only after a user click, shortcuts from the spec.
+        only after a user click, shortcuts from the spec. The scrollbar (`ui/lum-page-scrollbar.patch`) and the error
+        screen (`ui/lum-preview-parity.patch`) were ticked before they were done; now they are.
 12. [x] **Downloads** straight to the Downloads folder, no dialog, no download bubble or bar, " (1)" for existing names.
+
+## Lum Preview parity (December 2026)
+
+Found by comparing Lum with Lum Preview side by side; done in `ui/lum-preview-parity.patch` and the small patches next
+to it in `series`.
+
+- [x] Window dragging by the bar also in Hidden and Clear (the page's child window let the drag through).
+- [x] Hidden mode keeps the bar shown while the address is edited, a menu, the settings or the QR dialog is open; 0.45 s fade.
+- [x] Loading: 2 px progress bar at the top, the tab icon pulses; moon icon on the start page, globe without a favicon.
+- [x] Curved back / forward icons (19 px) and the circular reload arrow (17 px).
+- [x] Start page: no logo, footer with the shortcuts, left-aligned placeholder, 19 px higher in Always / Full,
+      re-themed right away, paste anywhere goes into the field. The first run opens it, not ungoogled-chromium's page.
+- [x] Page color sampled again when the page scrolls and every 4 s while the window is active.
+- [x] Closing the last tab opens a new tab instead of closing the window.
+- [x] Plus field slides in, buttons flash on click, reduced motion honored (Windows "Animation effects").
+- [x] Location, notifications, microphone and camera blocked by default (`privacy/block-sensitive-permissions-by-default.patch`).
+- [x] Settings panel labels all Polish or all English, with the browser language.
+- [ ] The omnibox uses Chromium's own link/search detection, not `classify()` from `renderer.js`.
+- [ ] Settings panel background blur (the panel is a separate window).
 
 ## Waiting for a decision (do not build yet)
 

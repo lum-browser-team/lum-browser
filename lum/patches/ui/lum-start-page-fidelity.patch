@@ -1,0 +1,150 @@
+Lum: the start page as in Lum Preview (ui-preview/start.html, start.js).
+
+No logo; the field's placeholder on the left; the footer lists the shortcuts
+(Ctrl+T new tab, Ctrl+L search, Ctrl+W close tab); 19 px higher in the Always and
+Full bar modes (the bar takes the top); pasting anywhere on the page goes into
+the field. The bar mode is passed to the page as lumBar.
+
+--- a/chrome/browser/resources/new_tab_page_third_party/new_tab_page_third_party.html
++++ b/chrome/browser/resources/new_tab_page_third_party/new_tab_page_third_party.html
+@@ -1,7 +1,7 @@
+ <!doctype html>
+ <!-- Lum: start page (new tab). One field in the middle: a phrase is searched, an address is opened.
+      Design: Lum Preview (docs/lum-ui-spec.md, "New tab"). No network requests. -->
+-<html dir="$i18n{textdirection}" lang="$i18n{language}" data-theme="$i18n{lumTheme}">
++<html dir="$i18n{textdirection}" lang="$i18n{language}" data-theme="$i18n{lumTheme}" data-bar="$i18n{lumBar}">
+   <head>
+     <meta charset="utf-8">
+     <title>$i18n{title}</title>
+@@ -11,12 +11,12 @@
+         --text: #ECECEC;
+         --ph: color-mix(in srgb, var(--text) 50%, var(--bg));
+         --icon: color-mix(in srgb, var(--text) 68%, var(--bg));
+-        --star: color-mix(in srgb, var(--text) 55%, var(--bg));
+         --hint: color-mix(in srgb, var(--text) 52%, var(--bg));
+         --hint-b: color-mix(in srgb, var(--text) 68%, var(--bg));
+         --foot: color-mix(in srgb, var(--text) 46%, var(--bg));
+         color-scheme: dark;
+       }
++      html, body, main { transition: background-color .4s ease; }
+       html, body {
+         background: var(--bg);
+         font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+@@ -32,17 +32,11 @@
+         height: 100%;
+         justify-content: center;
+         padding: 0 24px;
++        /* In the Always visible and Full bar modes the page starts below the
++           bar, so the field moves up by half the bar height (--lift) and stays
++           in the same spot in the window. */
++        transform: translateY(calc(-1 * var(--lift, 0px)));
+       }
+-      .logo {
+-        color: var(--text);
+-        height: 72px;
+-        margin-bottom: 44px;
+-        pointer-events: none;
+-        user-select: none;
+-        width: 72px;
+-      }
+-      .logo .star { fill: var(--star); }
+-      .logo .moon { fill: currentColor; }
+       .note {
+         display: flex;
+         flex-direction: column;
+@@ -66,8 +60,6 @@
+         padding: 0;
+       }
+       input::placeholder { color: var(--ph); }
+-      /* The hint sits in the middle; typed text starts at the left. */
+-      input:placeholder-shown { text-align: center; }
+       input:focus { outline: none; }
+       .act {
+         background: transparent;
+@@ -121,10 +113,6 @@
+   </head>
+   <body>
+     <main>
+-      <svg class="logo" viewBox="-6 -6 132 132" aria-hidden="true">
+-        <path class="moon" d="M52.34 0.5 A60 60 0 1 0 119.5 67.67 A48 48 0 1 1 52.34 0.5 Z"/>
+-        <path class="star" d="M96 12 Q98.4 27.6 114 30 Q98.4 32.4 96 48 Q93.6 32.4 78 30 Q93.6 27.6 96 12 Z"/>
+-      </svg>
+       <div class="note" id="note">
+         <div class="line">
+           <input id="field" type="text" autocomplete="off" spellcheck="false" autofocus>
+--- a/chrome/browser/resources/new_tab_page_third_party/new_tab_page_third_party.ts
++++ b/chrome/browser/resources/new_tab_page_third_party/new_tab_page_third_party.ts
+@@ -28,6 +28,12 @@
+ }
+ applyTheme(document.documentElement.dataset['theme'] || '');
+ 
++// Bar mode (lumBar() in ui-preview/start.js): with the bar always visible the
++// page is 38 px shorter, so the field moves up 19 px and keeps its place.
++const barMode = document.documentElement.dataset['bar'] || '';
++document.documentElement.style.setProperty(
++    '--lift', barMode === 'always' || barMode === 'full' ? '19px' : '0px');
++
+ interface Strings {
+   placeholder: string;
+   search: string;
+@@ -42,9 +48,9 @@
+     search: 'szukaj',
+     open: 'otwórz stronę',
+     footer: [
+-      ['Ctrl+L', 'adres'],
+       ['Ctrl+T', 'nowa karta'],
+-      ['Ctrl+Tab', 'następna karta'],
++      ['Ctrl+L', 'szukaj'],
++      ['Ctrl+W', 'zamknij kartę'],
+     ],
+   },
+   en: {
+@@ -52,9 +58,9 @@
+     search: 'search',
+     open: 'open page',
+     footer: [
+-      ['Ctrl+L', 'address'],
+       ['Ctrl+T', 'new tab'],
+-      ['Ctrl+Tab', 'next tab'],
++      ['Ctrl+L', 'search'],
++      ['Ctrl+W', 'close tab'],
+     ],
+   },
+ };
+@@ -164,6 +170,21 @@
+     focusField();
+   }
+ }, true);
++document.addEventListener('paste', (e: ClipboardEvent) => {
++  if (e.target === field) {
++    return;
++  }
++  const text = (e.clipboardData && e.clipboardData.getData('text')) || '';
++  if (!text) {
++    return;
++  }
++  e.preventDefault();
++  focusField();
++  field.setRangeText(
++      text, field.selectionStart ?? field.value.length,
++      field.selectionEnd ?? field.value.length, 'end');
++  field.dispatchEvent(new Event('input'));
++});
+ document.addEventListener('mousedown', (e: MouseEvent) => {
+   const target = e.target as Element | null;
+   if (target !== field && !(target && target.closest('#act'))) {
+--- a/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_ui.cc
++++ b/chrome/browser/ui/webui/new_tab_page_third_party/new_tab_page_third_party_ui.cc
+@@ -187,6 +187,12 @@
+                     base::StringPrintf("#%02X%02X%02X", SkColorGetR(lum_theme),
+                                        SkColorGetG(lum_theme),
+                                        SkColorGetB(lum_theme)));
++  // Lum: the bar mode, so the field stays in the same spot in the window.
++  const lum::BarMode lum_bar = lum::GetBarMode();
++  source->AddString("lumBar", lum_bar == lum::BarMode::kAlways ? "always"
++                              : lum_bar == lum::BarMode::kFull ? "full"
++                              : lum_bar == lum::BarMode::kClear ? "clear"
++                                                                : "hidden");
+ 
+   webui::SetupWebUIDataSource(
+       source, kNewTabPageThirdPartyResources,

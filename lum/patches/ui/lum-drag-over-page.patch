@@ -1,0 +1,23 @@
+Lum: window dragging by the bar also over the page (Hidden and Clear modes).
+
+In the Hidden and Clear bar modes the page lies under Lum's bar, so the page's
+legacy child HWND covers the bar. A caption hit returned from that child window
+dragged nothing; it now returns HTTRANSPARENT so Windows asks the browser window,
+which drags, snaps and maximizes itself.
+
+--- a/content/browser/renderer_host/legacy_render_widget_host_win.cc
++++ b/content/browser/renderer_host/legacy_render_widget_host_win.cc
+@@ -729,6 +729,13 @@
+     // highlighting on the maximize/restore buttons with Win11 snap layouts.
+     return HTTRANSPARENT;
+   }
++  if (hit_test != HTCLIENT) {
++    // Lum: in the Hidden and Clear bar modes the page lies under Lum's bar, so
++    // this HWND covers the bar. A caption (or other non-client) hit returned
++    // from here would belong to this child window and drag nothing; pass it
++    // through so the browser window drags, snaps and maximizes itself.
++    return HTTRANSPARENT;
++  }
+   return hit_test;
+ }
+ 
